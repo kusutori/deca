@@ -5,14 +5,16 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"sort"
 	"strings"
 
 	"github.com/kusutori/deca/internal/config"
+	"github.com/kusutori/deca/internal/engine"
 	"github.com/kusutori/deca/internal/ui"
 	"github.com/spf13/cobra"
 )
 
-// ConfigCmd is the parent command for config operations
+// ConfigCmd is the parent command for config operations.
 var ConfigCmd = &cobra.Command{
 	Use:   "config",
 	Short: "Manage configuration",
@@ -25,7 +27,7 @@ Subcommands:
   path   Show config file path`,
 }
 
-// ConfigEditCmd opens the configuration file in editor
+// ConfigEditCmd opens the configuration file in the user's editor.
 var ConfigEditCmd = &cobra.Command{
 	Use:   "edit",
 	Short: "Edit configuration in editor",
@@ -34,44 +36,41 @@ var ConfigEditCmd = &cobra.Command{
 This command detects your editor from the EDITOR or VISUAL
 environment variables and opens the config file.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		configPath := getConfigPath()
+		cfgPath := getConfigPath()
 
-		// Check if config exists
-		if _, err := os.Stat(configPath); os.IsNotExist(err) {
-			ui.Warning.Printf("Config file not found: %s\n", configPath)
+		if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
+			ui.Warning.Printf("Config file not found: %s\n", cfgPath)
 			ui.Info.Println("Run 'deca init' to create a default config.")
 			return nil
 		}
 
-		// Get editor
 		editor := getEditor()
 		if editor == "" {
 			ui.Warning.Println("No editor found (EDITOR not set)")
-			ui.Info.Printf("Config file: %s\n", configPath)
+			ui.Info.Printf("Config file: %s\n", cfgPath)
 			ui.Info.Println("Set EDITOR environment variable or open manually.")
 			return nil
 		}
 
-		ui.Info.Printf("Opening: %s\n", configPath)
+		ui.Info.Printf("Opening: %s\n", cfgPath)
 
-		// Open editor
-		var err error
+		editorArgs := strings.Fields(editor)
+		var c *exec.Cmd
 		switch runtime.GOOS {
 		case "windows":
-			err = exec.Command("cmd", "/c", "start", editor, configPath).Start()
-		case "darwin":
-			err = exec.Command("open", editor, configPath).Start()
+			c = exec.Command("cmd", "/c", "start", "", editor, cfgPath)
 		default:
-			// Linux/Unix - use the editor directly
-			editorArgs := strings.Split(editor, " ")
 			if len(editorArgs) > 1 {
-				err = exec.Command(editorArgs[0], append(editorArgs[1:], configPath)...).Start()
+				c = exec.Command(editorArgs[0], append(editorArgs[1:], cfgPath)...)
 			} else {
-				err = exec.Command(editor, configPath).Start()
+				c = exec.Command(editor, cfgPath)
 			}
+			c.Stdin = os.Stdin
+			c.Stdout = os.Stdout
+			c.Stderr = os.Stderr
 		}
 
-		if err != nil {
+		if err := c.Run(); err != nil {
 			return fmt.Errorf("failed to open editor: %w", err)
 		}
 
@@ -79,53 +78,58 @@ environment variables and opens the config file.`,
 	},
 }
 
-// ConfigShowCmd shows the current configuration
+// ConfigShowCmd shows the current configuration.
 var ConfigShowCmd = &cobra.Command{
 	Use:   "show",
 	Short: "Show current configuration",
 	Long:  `Display the current configuration file content with installed status.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		configPath := getConfigPath()
+		cfgPath := getConfigPath()
 
-		// Check if config exists
-		if _, err := os.Stat(configPath); os.IsNotExist(err) {
-			ui.Warning.Printf("Config file not found: %s\n", configPath)
+		if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
+			ui.Warning.Printf("Config file not found: %s\n", cfgPath)
 			ui.Info.Println("Run 'deca init' to create a default config.")
 			return nil
 		}
 
-		// Load config
-		cfg, err := config.Load(configPath)
+		cfg, err := config.Load(cfgPath)
 		if err != nil {
 			return fmt.Errorf("failed to load config: %w", err)
 		}
 
-		// Load state
 		statePath := config.DefaultStatePath()
 		state, _ := config.LoadState(statePath)
 
 		ui.Primary.Println("Configuration:")
-		ui.SearchMeta.Printf("  Config File: %s\n", configPath)
+		ui.SearchMeta.Printf("  Config File: %s\n", cfgPath)
 		ui.SearchMeta.Printf("  Bin Directory: %s\n", cfg.BinDir)
 		ui.SearchMeta.Printf("  OS: %s\n", cfg.OS)
 		ui.SearchMeta.Printf("  Arch: %s\n", cfg.Arch)
+		if cfg.DownloadProxy != "" {
+			ui.SearchMeta.Printf("  Download Proxy: %s\n", cfg.DownloadProxy)
+		}
 		fmt.Println()
 
 		if len(cfg.Packages) > 0 {
 			ui.Primary.Println("Packages:")
-			for name, pkg := range cfg.Packages {
-				// Get installed state
+			names := make([]string, 0, len(cfg.Packages))
+			for name := range cfg.Packages {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+
+			for _, name := range names {
+				pkg := cfg.Packages[name]
 				installed, exists := state.GetPackage(name)
 
 				ui.PackageName.Printf("  %s\n", name)
 				ui.SearchMeta.Printf("    -> %s\n", pkg.Repo)
 
-				// Show installed version if exists
 				if exists {
 					if installed.Version != "" {
 						ui.SearchMeta.Printf("    Installed: %s\n", installed.Version)
 					}
-					if installed.InstalledAt.IsZero() == false {
+					if !installed.InstalledAt.IsZero() {
 						ui.SearchMeta.Printf("    At: %s\n", installed.InstalledAt.Format("2006-01-02"))
 					}
 				} else {
@@ -141,96 +145,97 @@ var ConfigShowCmd = &cobra.Command{
 	},
 }
 
-// ConfigPathCmd shows the config file path
+// ConfigPathCmd shows the config file path.
 var ConfigPathCmd = &cobra.Command{
 	Use:   "path",
 	Short: "Show config file path",
 	Long:  `Display the path to the configuration file.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		configPath := getConfigPath()
-		fmt.Println(configPath)
+		fmt.Println(getConfigPath())
 		return nil
 	},
 }
 
-// ConfigDiffCmd shows the difference between config and state
+// ConfigDiffCmd shows the declarative diff between deca.toml and installed state.
 var ConfigDiffCmd = &cobra.Command{
 	Use:   "diff",
 	Short: "Show changes between config and installed packages",
 	Long: `Show the differences between your configuration file and
-what is currently installed. This helps identify packages that:
-  - Are in config but not installed
-  - Are installed but not in config
-  - Have updates available`,
+what is currently installed. This identifies packages that:
+  - Are in config but not installed (+)
+  - Have pinned version or configuration drift (~)
+  - Are installed but removed from config (-)`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		configPath := getConfigPath()
+		cfgPath := getConfigPath()
 
-		// Check if config exists
-		if _, err := os.Stat(configPath); os.IsNotExist(err) {
-			ui.Warning.Printf("Config file not found: %s\n", configPath)
+		if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
+			ui.Warning.Printf("Config file not found: %s\n", cfgPath)
 			ui.Info.Println("Run 'deca init' to create a default config.")
 			return nil
 		}
 
-		// Load config
-		cfg, err := config.Load(configPath)
+		cfg, err := config.Load(cfgPath)
 		if err != nil {
 			return fmt.Errorf("failed to load config: %w", err)
 		}
 
-		// Load state
 		statePath := config.DefaultStatePath()
 		state, err := config.LoadState(statePath)
 		if err != nil {
-			// State file might not exist
-			state = &config.State{Packages: make(map[string]config.InstalledPackage)}
+			state = config.NewState()
+		}
+
+		eng := newEngine(cfg, state, statePath)
+		plan, err := eng.Plan(getContext(), engine.PlanOptions{
+			Prune:   true,
+			Offline: true,
+		})
+		if err != nil {
+			return err
 		}
 
 		ui.Primary.Println("Configuration Changes:")
 		fmt.Println()
 
-		// Track changes
-		var toInstall []string
-		var toRemove []string
-
-		// Check packages in config vs state
-		for name := range cfg.Packages {
-			_, exists := state.GetPackage(name)
-			if !exists {
-				toInstall = append(toInstall, name)
+		var toInstall, toChange, toRemove []engine.PlanAction
+		for _, a := range plan.Actions {
+			switch a.Kind {
+			case engine.ActionInstall:
+				toInstall = append(toInstall, a)
+			case engine.ActionUpgrade, engine.ActionReinstall:
+				toChange = append(toChange, a)
+			case engine.ActionRemove:
+				toRemove = append(toRemove, a)
 			}
 		}
 
-		// Check packages in state but not in config
-		for name := range state.Packages {
-			if _, exists := cfg.Packages[name]; !exists {
-				toRemove = append(toRemove, name)
-			}
-		}
-
-		// Print summary
 		if len(toInstall) > 0 {
 			ui.Warning.Println("Packages to install:")
-			for _, name := range toInstall {
-				pkg := cfg.Packages[name]
-				ui.PackageName.Printf("  + %s\n", name)
-				ui.SearchMeta.Printf("    -> %s\n", pkg.Repo)
+			for _, a := range toInstall {
+				ui.PackageName.Printf("  + %s\n", a.Name)
+				ui.SearchMeta.Printf("    -> %s\n", a.Package.Repo)
+			}
+			fmt.Println()
+		}
+
+		if len(toChange) > 0 {
+			ui.Warning.Println("Packages to update/reinstall:")
+			for _, a := range toChange {
+				ui.PackageName.Printf("  ~ %s (%s)\n", a.Name, a.Reason)
 			}
 			fmt.Println()
 		}
 
 		if len(toRemove) > 0 {
 			ui.Warning.Println("Installed packages not in config (will be removed on next apply):")
-			for _, name := range toRemove {
-				installed, _ := state.GetPackage(name)
-				ui.PackageName.Printf("  - %s\n", name)
-				ui.SearchMeta.Printf("    Installed: %s\n", installed.Version)
+			for _, a := range toRemove {
+				ui.PackageName.Printf("  - %s\n", a.Name)
+				ui.SearchMeta.Printf("    Installed: %s\n", a.CurrentVersion)
 			}
 			fmt.Println()
 		}
 
-		// Summary
-		totalChanges := len(toInstall) + len(toRemove)
+		totalChanges := len(toInstall) + len(toChange) + len(toRemove)
 		if totalChanges == 0 {
 			ui.Success.Println("No changes - config matches installed packages")
 		} else {
@@ -243,32 +248,22 @@ what is currently installed. This helps identify packages that:
 }
 
 func init() {
-	// Add subcommands to config
 	ConfigCmd.AddCommand(ConfigEditCmd)
 	ConfigCmd.AddCommand(ConfigShowCmd)
 	ConfigCmd.AddCommand(ConfigPathCmd)
 	ConfigCmd.AddCommand(ConfigDiffCmd)
-
-	// Set edit as the default action when no subcommand is provided
 	ConfigCmd.RunE = ConfigEditCmd.RunE
-
 	RootCmd.AddCommand(ConfigCmd)
 }
 
-// getEditor returns the editor to use
 func getEditor() string {
-	// Check environment variables
-	editor := os.Getenv("EDITOR")
-	if editor != "" {
+	if editor := os.Getenv("EDITOR"); editor != "" {
 		return editor
 	}
-
-	visual := os.Getenv("VISUAL")
-	if visual != "" {
+	if visual := os.Getenv("VISUAL"); visual != "" {
 		return visual
 	}
 
-	// Common editors
 	editors := []string{
 		"vim", "vi", "nvim",
 		"nano", "pico",

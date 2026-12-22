@@ -1,210 +1,135 @@
 package cmd
 
 import (
-	"context"
 	"fmt"
 	"os"
-	"strings"
-	"sync"
 
 	"github.com/kusutori/deca/internal/config"
+	"github.com/kusutori/deca/internal/engine"
 	decaerrors "github.com/kusutori/deca/internal/errors"
-	"github.com/kusutori/deca/internal/github"
-	"github.com/kusutori/deca/internal/install"
 	"github.com/kusutori/deca/internal/ui"
 	"github.com/spf13/cobra"
-	"golang.org/x/sync/errgroup"
 )
 
-// ApplyCmd applies the configuration
+// ApplyCmd applies the declarative configuration.
 var ApplyCmd = &cobra.Command{
 	Use:   "apply",
-	Short: "Apply configuration and install packages",
-	Long: `Apply the configuration file and install/update packages.
+	Short: "Apply configuration and reconcile installed packages",
+	Long: `Apply the configuration file to reconcile installed packages with deca.toml.
 
-This command reads the configuration file and ensures all packages
-are installed with the specified versions.`,
+This command installs missing packages, upgrades outdated ones, reinstalls packages
+whose configuration changed or whose binary is missing on disk, and prunes packages
+removed from deca.toml (unless --no-prune is passed).`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		prereleaseFlag, _ := cmd.Flags().GetBool("prerelease")
+		noPrune, _ := cmd.Flags().GetBool("no-prune")
+
 		cfg, err := loadConfig()
 		if err != nil {
 			return decaerrors.NewConfigNotFoundError(getConfigPath())
 		}
 
-		// Create installer
-		installer := install.NewInstaller(cfg.BinDir)
-
-		// Ensure bin directory exists
-		if err := installer.EnsureBinDir(); err != nil {
-			return decaerrors.NewPermissionDeniedError("create bin directory")
-		}
-
-		// Load state
 		statePath := config.DefaultStatePath()
 		state, err := config.LoadState(statePath)
 		if err != nil {
 			return decaerrors.NewDecaError(decaerrors.ErrCodeConfigInvalid, "failed to load state").WithParent(err)
 		}
 
-		// Create GitHub client
-		ghClient := github.NewClient()
-		ctx := context.Background()
-
-		// Track results
-		results := make([]string, 0)
-		var m sync.Mutex
-		var errs []error
-
-		// Process packages
-		g, ctx := errgroup.WithContext(ctx)
-
-		runtimeOS := cfg.OS
-		runtimeArch := cfg.Arch
-		for name, pkg := range cfg.Packages {
-			name, pkg := name, pkg
-			g.Go(func() error {
-				result, err := installPackage(ctx, ghClient, installer, name, &pkg, state, runtimeOS, runtimeArch, prereleaseFlag)
-				m.Lock()
-				if err != nil {
-					errs = append(errs, err)
-				} else if result != "" {
-					results = append(results, result)
-				}
-				m.Unlock()
-				return nil
-			})
+		eng := newEngine(cfg, state, statePath)
+		ctx := cmd.Context()
+		if ctx == nil {
+			ctx = getContext()
 		}
 
-		if err := g.Wait(); err != nil {
+		plan, err := eng.Plan(ctx, engine.PlanOptions{
+			Prune:           !noPrune,
+			ForcePrerelease: prereleaseFlag,
+		})
+		if err != nil {
 			return err
 		}
 
-		// Save state
-		if err := state.SaveState(statePath); err != nil {
-			return decaerrors.NewDecaError(decaerrors.ErrCodeConfigSave, "failed to save state").WithParent(err)
+		report, err := eng.Execute(ctx, plan, engine.ExecOptions{
+			DryRun:   dryRun,
+			OnStatus: printStatus,
+		})
+		if err != nil {
+			return err
 		}
 
-		// Print results
-		if len(results) > 0 {
-			ui.Primary.Println("Installed/Updated:")
-			for _, r := range results {
-				ui.PackageName.Printf("  %s\n", r)
-			}
-			fmt.Println()
-		}
+		printExecReport(report)
 
-		if len(errs) > 0 {
-			ui.Error.Println("Errors:")
-			ui.PrintMultipleErrors(errs)
-			fmt.Println()
-		}
-
-		// Check if bin dir is in PATH
-		if !installer.BinDirInPATH() {
+		if !dryRun && eng.Installer != nil && !eng.Installer.BinDirInPATH() {
 			ui.Warning.Printf("\nNote: %s is not in your PATH.\n", cfg.BinDir)
-			ui.Info.Printf("Add it with: %s\n", installer.AddToPATHInstructions())
+			ui.Info.Printf("Add it with: %s\n", eng.Installer.AddToPATHInstructions())
 		}
 
+		if len(report.Failed) > 0 {
+			return fmt.Errorf("apply finished with %d error(s)", len(report.Failed))
+		}
 		return nil
 	},
 }
 
 func init() {
 	ApplyCmd.Flags().Bool("prerelease", false, "Include pre-release versions when selecting latest package versions")
+	ApplyCmd.Flags().Bool("no-prune", false, "Do not remove installed packages that are absent from deca.toml")
 	RootCmd.AddCommand(ApplyCmd)
 }
 
-func installPackage(ctx context.Context, ghClient *github.Client, installer *install.Installer, name string, pkg *config.Package, state *config.State, runtimeOS, runtimeArch string, forcePrerelease bool) (string, error) {
-	ok, targetOS, targetArch, err := config.PackageMatches(pkg, runtimeOS, runtimeArch)
-	if err != nil {
-		return "", decaerrors.NewDecaError(decaerrors.ErrCodeConfigInvalid, "invalid os/arch condition").WithParent(err)
+func printExecReport(report *engine.ExecReport) {
+	if report == nil {
+		return
 	}
-	if !ok {
-		if verbose {
-			ui.Info.Printf("%s: skipped (os/arch condition)\n", name)
+
+	if report.DryRun {
+		ui.Info.Println("Dry run — no changes were made:")
+		fmt.Println()
+	}
+
+	if len(report.Applied) > 0 {
+		if report.DryRun {
+			ui.Primary.Println("Would Install/Update:")
+		} else {
+			ui.Primary.Println("Installed/Updated:")
 		}
-		return "", nil
-	}
-
-	owner, repo, err := github.ParseRepo(pkg.Repo)
-	if err != nil {
-		return "", decaerrors.NewPackageNotFoundError(name).WithParent(err)
-	}
-
-	// Get latest release
-	printStatus(fmt.Sprintf("Fetching %s...", name))
-	release, err := releaseForPackage(ctx, ghClient, owner, repo, pkg, forcePrerelease)
-	if err != nil {
-		return "", decaerrors.NewGitHubAPIError(
-			fmt.Errorf("%s: failed to fetch release: %w", name, err),
-		)
-	}
-
-	// Find matching asset
-	asset, err := github.FindMatchingAsset(release, pkg.Asset, targetOS, targetArch)
-	if err != nil {
-		return "", decaerrors.NewAssetNotFoundError(pkg.OS, pkg.Arch, pkg.Asset).WithParent(err)
-	}
-
-	// Check if already installed
-	installed, exists := state.GetPackage(name)
-	currentVersion := strings.TrimPrefix(installed.Version, "v")
-	newVersion := strings.TrimPrefix(release.TagName, "v")
-
-	if exists && currentVersion == newVersion {
-		if verbose {
-			ui.SearchMeta.Printf("%s: already installed (v%s)\n", name, currentVersion)
+		for _, r := range report.Applied {
+			ui.PackageName.Printf("  %s\n", r.Message)
 		}
-		return fmt.Sprintf("%s v%s (up to date)", name, newVersion), nil
+		fmt.Println()
 	}
 
-	// Install with rollback support
-	var backupPath string
-	var targetPath string
-	if exists && installed.InstallType != config.InstallTypeSystem {
-		targetPath = install.BinaryPath(installer.BinDir, name, installed.InstallType)
-		if targetPath != "" {
-			if _, err := os.Stat(targetPath); err == nil {
-				backupPath, err = install.BackupFile(targetPath)
-				if err != nil {
-					return "", decaerrors.NewInstallError(name, err)
-				}
-			}
+	if len(report.Removed) > 0 {
+		if report.DryRun {
+			ui.Warning.Println("Would Remove:")
+		} else {
+			ui.Warning.Println("Removed:")
+		}
+		for _, r := range report.Removed {
+			ui.PackageName.Printf("  %s\n", r.Message)
+		}
+		fmt.Println()
+	}
+
+	if len(report.UpToDate) > 0 && (verbose || (len(report.Applied) == 0 && len(report.Removed) == 0 && len(report.Failed) == 0)) {
+		ui.Installed.Printf("%d package(s) already up to date\n", len(report.UpToDate))
+	}
+
+	if len(report.Skipped) > 0 && verbose {
+		for _, s := range report.Skipped {
+			ui.Info.Printf("  %s: skipped (%s)\n", s.Name, s.Reason)
 		}
 	}
 
-	printStatus(fmt.Sprintf("Installing %s v%s...", name, release.TagName))
-	result, err := installer.Install(name, release, asset, pkg.InstallType)
-	if err != nil {
-		if backupPath != "" {
-			_ = install.RestoreFile(backupPath, targetPath)
+	if len(report.Failed) > 0 {
+		ui.Error.Println("Errors:")
+		errs := make([]error, len(report.Failed))
+		for i, fe := range report.Failed {
+			errs[i] = fe
 		}
-		return "", decaerrors.NewInstallError(name, err)
+		ui.PrintMultipleErrors(errs)
+		fmt.Println()
 	}
-	if backupPath != "" {
-		_ = install.RemoveBackup(backupPath)
-	}
-
-	// Update state
-	state.SetPackage(name, installedPackageFromResult(name, pkg, installer, release, result))
-
-	// Auto-create desktop entry for AppImage if desktop config is present
-	if result.InstallType == config.InstallTypeAppImage && pkg.Desktop != nil {
-		if desktopErr := generateDesktopEntry(name); desktopErr != nil {
-			ui.Warning.Printf("Warning: failed to create desktop entry for %s: %v\n", name, desktopErr)
-		}
-	}
-
-	// Format result message based on package type
-	oldVersion := strings.TrimPrefix(installed.Version, "v")
-	if oldVersion == "" {
-		oldVersion = "?"
-	}
-	if result.BinaryPath == "" {
-		// System package
-		return fmt.Sprintf("%s v%s (system package)", name, strings.TrimPrefix(release.TagName, "v")), nil
-	}
-	return fmt.Sprintf("%s v%s -> %s", name, oldVersion, result.BinaryPath), nil
 }
 
 func loadConfig() (*config.Config, error) {

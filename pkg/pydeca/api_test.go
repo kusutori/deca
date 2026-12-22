@@ -36,7 +36,7 @@ bat = { repo = "sharkdp/bat", asset = "*.tar.gz" }
 	if err != nil {
 		t.Fatalf("LoadConfigJSON failed: %v", err)
 	}
-	if !strings.Contains(cfgJSON, `"BinDir":"/tmp/bin"`) {
+	if !strings.Contains(cfgJSON, `"bin_dir":"/tmp/bin"`) {
 		t.Fatalf("unexpected config JSON: %s", cfgJSON)
 	}
 

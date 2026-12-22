@@ -317,28 +317,50 @@ func TestLoadStateReadFailure(t *testing.T) {
 }
 
 func TestSaveStateDependencyFailures(t *testing.T) {
-	state := &State{Packages: map[string]InstalledPackage{}}
-
-	t.Run("mkdir failure", func(t *testing.T) {
-		origMkdir := stateMkdirAll
-		stateMkdirAll = func(string, os.FileMode) error { return os.ErrPermission }
-		defer func() { stateMkdirAll = origMkdir }()
-		if err := state.SaveState("/tmp/state.json"); !os.IsPermission(err) {
-			t.Fatalf("expected permission error, got %v", err)
-		}
-	})
+	state := NewState()
 
 	t.Run("write failure", func(t *testing.T) {
-		origMkdir := stateMkdirAll
-		origWrite := stateWriteFile
-		stateMkdirAll = func(string, os.FileMode) error { return nil }
-		stateWriteFile = func(string, []byte, os.FileMode) error { return os.ErrPermission }
-		defer func() {
-			stateMkdirAll = origMkdir
-			stateWriteFile = origWrite
-		}()
+		origWrite := stateWriteFunc
+		stateWriteFunc = func(string, []byte, os.FileMode) error { return os.ErrPermission }
+		defer func() { stateWriteFunc = origWrite }()
 		if err := state.SaveState("/tmp/state.json"); !os.IsPermission(err) {
 			t.Fatalf("expected permission error, got %v", err)
 		}
 	})
+}
+
+func TestStateConcurrentAccessAndSnapshot(t *testing.T) {
+	state := NewState()
+	tmpPath := filepath.Join(t.TempDir(), "state.json")
+
+	done := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		go func(id int) {
+			for j := 0; j < 20; j++ {
+				name := "pkg"
+				if id%2 == 0 {
+					state.SetPackage(name, InstalledPackage{Repo: "owner/pkg", Version: "v1.0.0"})
+				} else {
+					_, _ = state.GetPackage(name)
+					_ = state.Snapshot()
+				}
+			}
+			done <- struct{}{}
+		}(i)
+	}
+	for i := 0; i < 8; i++ {
+		<-done
+	}
+	if err := state.SaveState(tmpPath); err != nil {
+		t.Fatalf("SaveState failed: %v", err)
+	}
+
+	pkg := InstalledPackage{ExposedPath: "/bin/a"}
+	if got := pkg.EffectiveExposedBins(); len(got) != 1 || got[0] != "/bin/a" {
+		t.Fatalf("EffectiveExposedBins legacy = %v", got)
+	}
+	pkg.ExposedBins = []string{"/bin/a", "/bin/b"}
+	if got := pkg.EffectiveExposedBins(); len(got) != 2 {
+		t.Fatalf("EffectiveExposedBins multi = %v", got)
+	}
 }

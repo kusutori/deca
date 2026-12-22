@@ -4,1239 +4,718 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
-	"errors"
+	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/kusutori/deca/internal/cache"
 	"github.com/kusutori/deca/internal/config"
+	"github.com/kusutori/deca/internal/download"
 	"github.com/kusutori/deca/internal/github"
 )
 
-func TestNewInstaller(t *testing.T) {
-	installer := NewInstaller("/test/bin")
-	if installer.BinDir != "/test/bin" {
-		t.Errorf("expected bin_dir '/test/bin', got '%s'", installer.BinDir)
-	}
-}
-
-func TestEnsureBinDir(t *testing.T) {
-	tmpDir := t.TempDir()
-	binDir := filepath.Join(tmpDir, "bin")
-
-	installer := NewInstaller(binDir)
-	if err := installer.EnsureBinDir(); err != nil {
-		t.Fatalf("failed to create bin directory: %v", err)
-	}
-
-	// Verify directory exists
-	if _, err := os.Stat(binDir); err != nil {
-		t.Errorf("bin directory not created: %v", err)
-	}
-}
-
-func TestBinDirInPATH(t *testing.T) {
-	// Create a temp directory and add it to PATH
-	tmpDir := t.TempDir()
-	installer := NewInstaller(tmpDir)
-
-	// Without PATH modification, it should be false
-	if installer.BinDirInPATH() {
-		t.Error("expected BinDirInPATH to return false when not in PATH")
-	}
-
-	// Note: We can't easily modify the process PATH for testing
-	// This would require subprocess testing
-}
-
-func TestUninstall(t *testing.T) {
-	restoreRuntime := mockRuntime("linux", "amd64")
-	defer restoreRuntime()
-
-	tmpDir := t.TempDir()
-	binDir := filepath.Join(tmpDir, "bin")
-	installer := NewInstaller(binDir)
-
-	// Create the bin directory first
-	if err := os.MkdirAll(binDir, 0755); err != nil {
-		t.Fatalf("failed to create bin dir: %v", err)
-	}
-
-	// Create a test binary
-	binaryPath := filepath.Join(binDir, "testbinary")
-	if err := os.WriteFile(binaryPath, []byte("#!/bin/bash\necho test"), 0755); err != nil {
-		t.Fatalf("failed to create test binary: %v", err)
-	}
-
-	// Uninstall
-	if err := installer.Uninstall("testbinary", config.InstallTypeBinary, ""); err != nil {
-		t.Fatalf("failed to uninstall: %v", err)
-	}
-
-	// Verify file is removed
-	if _, err := os.Stat(binaryPath); !os.IsNotExist(err) {
-		t.Error("binary should have been removed")
-	}
-}
-
-func TestUninstallNotExists(t *testing.T) {
-	restoreRuntime := mockRuntime("linux", "amd64")
-	defer restoreRuntime()
-
-	tmpDir := t.TempDir()
-	binDir := filepath.Join(tmpDir, "bin")
-	installer := NewInstaller(binDir)
-
-	// Try to uninstall non-existent binary
-	err := installer.Uninstall("nonexistent", config.InstallTypeBinary, "")
-	if err != os.ErrNotExist {
-		t.Errorf("expected os.ErrNotExist, got %v", err)
-	}
-}
-
-func TestCopyFile(t *testing.T) {
-	tmpDir := t.TempDir()
-	src := filepath.Join(tmpDir, "src")
-	dst := filepath.Join(tmpDir, "dst")
-
-	// Write source file
-	content := "test content"
-	if err := os.WriteFile(src, []byte(content), 0644); err != nil {
-		t.Fatalf("failed to create source file: %v", err)
-	}
-
-	// Copy
-	if err := copyFile(src, dst); err != nil {
-		t.Fatalf("failed to copy file: %v", err)
-	}
-
-	// Verify content
-	data, err := os.ReadFile(dst)
-	if err != nil {
-		t.Fatalf("failed to read destination: %v", err)
-	}
-	if string(data) != content {
-		t.Errorf("content mismatch: got %q, want %q", string(data), content)
-	}
-}
-
-func TestCopyFilePermissions(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows does not expose POSIX execute bits through os.FileMode")
-	}
-
-	tmpDir := t.TempDir()
-	src := filepath.Join(tmpDir, "src")
-	dst := filepath.Join(tmpDir, "dst")
-
-	// Write source file with execute permissions
-	if err := os.WriteFile(src, []byte("#!/bin/bash"), 0755); err != nil {
-		t.Fatalf("failed to create source file: %v", err)
-	}
-
-	// Copy
-	if err := copyFile(src, dst); err != nil {
-		t.Fatalf("failed to copy file: %v", err)
-	}
-
-	// Verify permissions
-	info, err := os.Stat(dst)
-	if err != nil {
-		t.Fatalf("failed to stat destination: %v", err)
-	}
-	// Should have execute permission
-	if info.Mode()&0111 == 0 {
-		t.Error("destination should have execute permissions")
-	}
-}
-
-func TestAddToPATHInstructions(t *testing.T) {
-	tests := []struct {
-		shell    string
-		binDir   string
-		wantHome bool
-	}{
-		{"bash", "/home/user/.local/bin", true},
-		{"zsh", "/home/user/.local/bin", true},
-		{"fish", "/home/user/.local/bin", true},
-		{"unknown", "/custom/bin", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.shell, func(t *testing.T) {
-			origShell := os.Getenv("SHELL")
-			os.Setenv("SHELL", "/bin/"+tt.shell)
-			t.Cleanup(func() { os.Setenv("SHELL", origShell) })
-
-			installer := NewInstaller(tt.binDir)
-			instructions := installer.AddToPATHInstructions()
-
-			if tt.wantHome {
-				if instructions == "" {
-					t.Error("expected non-empty instructions")
-				}
-			} else if !strings.Contains(instructions, tt.binDir) {
-				t.Fatalf("expected fallback instructions to include bin dir, got %q", instructions)
-			}
-		})
-	}
-}
-
-func TestDetectShell(t *testing.T) {
-	// Save original
-	original := os.Getenv("SHELL")
-	defer os.Setenv("SHELL", original)
-
-	tests := []struct {
-		shell string
-		want  string
-	}{
-		{"/bin/bash", "bash"},
-		{"/usr/bin/bash", "bash"},
-		{"/bin/zsh", "zsh"},
-		{"/usr/bin/zsh", "zsh"},
-		{"/usr/bin/fish", "fish"},
-		{"/bin/sh", "sh"},
-		{"", ""},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.shell, func(t *testing.T) {
-			os.Setenv("SHELL", tt.shell)
-			got := detectShell()
-			if got != tt.want {
-				t.Errorf("detectShell() = %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestInstallResult(t *testing.T) {
-	result := &InstallResult{
-		Name:        "test",
-		Version:     "v1.0.0",
-		BinaryPath:  "/usr/local/bin/test",
-		AssetName:   "test-linux-amd64.tar.gz",
-		InstallType: config.InstallTypeBinary,
-	}
-
-	if result.Name != "test" {
-		t.Errorf("expected name 'test', got '%s'", result.Name)
-	}
-	if result.Version != "v1.0.0" {
-		t.Errorf("expected version 'v1.0.0', got '%s'", result.Version)
-	}
-	if result.InstallType != config.InstallTypeBinary {
-		t.Errorf("expected InstallType 'binary', got '%s'", result.InstallType)
-	}
-}
-
-func TestInstall_CreatesBinDir(t *testing.T) {
-	tmpDir := t.TempDir()
-	binDir := filepath.Join(tmpDir, "newbin")
-	installer := NewInstaller(binDir)
-
-	// Ensure bin dir doesn't exist yet
-	if _, err := os.Stat(binDir); !os.IsNotExist(err) {
-		t.Fatal("bin dir should not exist")
-	}
-
-	// Create a minimal release and asset for testing
-	release := &github.ReleaseInfo{
-		TagName: "v1.0.0",
-		Assets: []github.AssetInfo{
-			{Name: "tool", DownloadURL: "http://example.com/tool"},
-		},
-	}
-
-	// This will fail due to HTTP, but bin dir should be created
-	installer.Install("tool", release, &release.Assets[0])
-
-	// Verify bin dir was created
-	if _, err := os.Stat(binDir); err != nil {
-		t.Errorf("bin dir should have been created: %v", err)
-	}
-}
-
-func TestInstall_CreateBinDirFailure(t *testing.T) {
-	tmpDir := t.TempDir()
-	binFile := filepath.Join(tmpDir, "bin")
-	if err := os.WriteFile(binFile, []byte("not a dir"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	installer := NewInstaller(filepath.Join(binFile, "child"))
-	release := &github.ReleaseInfo{TagName: "v1.0.0", Owner: "owner", Repo: "repo"}
-	asset := &github.AssetInfo{Name: "tool.tar.gz", DownloadURL: "http://example.com/tool.tar.gz"}
-	if _, err := installer.Install("tool", release, asset); err == nil {
-		t.Fatal("expected bin dir creation failure")
-	}
-}
-
-func TestInstallRegularBinaryArchive(t *testing.T) {
-	restoreRuntime := mockRuntime("linux", "amd64")
-	defer restoreRuntime()
-
-	tests := []struct {
-		name        string
-		files       map[string]tarTestFile
-		wantContent string
-	}{
-		{
-			name: "finds named executable",
-			files: map[string]tarTestFile{
-				"tool":      {content: "named executable", mode: 0755},
-				"README.md": {content: "readme", mode: 0644},
-			},
-			wantContent: "named executable",
-		},
-		{
-			name: "falls back to first regular file",
-			files: map[string]tarTestFile{
-				"README.md": {content: "regular file", mode: 0644},
-			},
-			wantContent: "regular file",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			payload := tarGzInstallBytes(t, tt.files)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = w.Write(payload)
-			}))
-			defer server.Close()
-
-			tmpDir := t.TempDir()
-			oldHome := os.Getenv("HOME")
-			os.Setenv("HOME", tmpDir)
-			t.Cleanup(func() { os.Setenv("HOME", oldHome) })
-
-			installer := NewInstaller(filepath.Join(tmpDir, "bin"))
-			release := &github.ReleaseInfo{TagName: "v1.0.0", Owner: "owner", Repo: "repo"}
-			asset := &github.AssetInfo{Name: "tool-linux-amd64.tar.gz", DownloadURL: server.URL}
-
-			result, err := installer.Install("tool", release, asset)
-			if err != nil {
-				t.Fatalf("Install failed: %v", err)
-			}
-			if result.InstallType != config.InstallTypeBinary || result.BinaryPath == "" || result.ExposedPath != result.BinaryPath {
-				t.Fatalf("unexpected result: %+v", result)
-			}
-			data, err := os.ReadFile(result.BinaryPath)
-			if err != nil {
-				t.Fatalf("failed to read installed binary: %v", err)
-			}
-			if string(data) != tt.wantContent {
-				t.Fatalf("content mismatch: got %q want %q", string(data), tt.wantContent)
-			}
-		})
-	}
-}
-
-func TestInstallRegularSingleFile(t *testing.T) {
-	restoreRuntime := mockRuntime("linux", "amd64")
-	defer restoreRuntime()
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("single binary"))
-	}))
-	defer server.Close()
-
-	tmpDir := t.TempDir()
-	oldHome := os.Getenv("HOME")
-	os.Setenv("HOME", tmpDir)
-	t.Cleanup(func() { os.Setenv("HOME", oldHome) })
-
-	installer := NewInstaller(filepath.Join(tmpDir, "bin"))
-	release := &github.ReleaseInfo{TagName: "v1.0.0", Owner: "owner", Repo: "repo"}
-	asset := &github.AssetInfo{Name: "tool", DownloadURL: server.URL}
-	result, err := installer.Install("tool", release, asset)
-	if err != nil {
-		t.Fatalf("Install single file failed: %v", err)
-	}
-	data, err := os.ReadFile(result.BinaryPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "single binary" {
-		t.Fatalf("unexpected installed content: %q", string(data))
-	}
-}
-
-func TestInstallResultWithSystemPkgName(t *testing.T) {
-	result := &InstallResult{
-		Name:          "fresh",
-		Version:       "v0.1.98",
-		BinaryPath:    "",
-		AssetName:     "fresh-editor_0.1.98-1_amd64.deb",
-		InstallType:   config.InstallTypeSystem,
-		SystemPkgName: "fresh-editor",
-	}
-
-	if result.SystemPkgName != "fresh-editor" {
-		t.Errorf("expected SystemPkgName 'fresh-editor', got '%s'", result.SystemPkgName)
-	}
-}
-
-func TestDetectPackageTypeMSI(t *testing.T) {
-	if got := DetectPackageType("AppSetup.msi"); got != "msi" {
-		t.Fatalf("expected msi package type, got %q", got)
-	}
-}
-
-func TestResolveWindowsInstallMode(t *testing.T) {
-	tests := []struct {
-		name       string
-		asset      string
-		preference string
-		want       string
-		wantErr    bool
-	}{
-		{name: "auto msi", asset: "tool.msi", preference: "auto", want: "msi"},
-		{name: "auto exe", asset: "tool.exe", preference: "auto", want: "portable"},
-		{name: "explicit portable", asset: "tool.zip", preference: "portable", want: "portable"},
-		{name: "explicit installer", asset: "setup.exe", preference: "installer", want: "installer"},
-		{name: "installer requires exe", asset: "setup.zip", preference: "installer", wantErr: true},
-		{name: "msi requires msi", asset: "setup.exe", preference: "msi", wantErr: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := resolveWindowsInstallMode(tt.asset, tt.preference)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatal("expected error")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if got != tt.want {
-				t.Fatalf("expected %q, got %q", tt.want, got)
-			}
-		})
-	}
-}
-
-func TestExposeWindowsExecutable(t *testing.T) {
-	tmpDir := t.TempDir()
-	target := filepath.Join(tmpDir, "packages", "tool.exe")
-	exposed := filepath.Join(tmpDir, "bin", "tool.exe")
-	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(target, []byte("portable exe"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	linkType, err := exposeWindowsExecutable(target, exposed)
-	if err != nil {
-		t.Fatalf("expose failed: %v", err)
-	}
-	if linkType != "hardlink" && linkType != "copy" {
-		t.Fatalf("unexpected link type: %s", linkType)
-	}
-	data, err := os.ReadFile(exposed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "portable exe" {
-		t.Fatalf("unexpected exposed content: %q", string(data))
-	}
-}
-
-func TestWindowsInstallRootAndHelpers(t *testing.T) {
-	oldLocalAppData := os.Getenv("LOCALAPPDATA")
-	tmpDir := t.TempDir()
-	os.Setenv("LOCALAPPDATA", tmpDir)
-	t.Cleanup(func() { os.Setenv("LOCALAPPDATA", oldLocalAppData) })
-
-	root := WindowsInstallRoot(`bad/name:tool`, `v1.0.0`)
-	want := filepath.Join(tmpDir, "deca", "packages", "bad_name_tool", "v1.0.0")
-	if root != want {
-		t.Fatalf("unexpected install root: got %s want %s", root, want)
-	}
-
-	files := []string{"bin/tool.exe", "README.md"}
-	srcRoot := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(srcRoot, "bin"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(srcRoot, "bin", "tool.exe"), []byte("exe"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(srcRoot, "README.md"), []byte("readme"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	dstRoot := t.TempDir()
-	if err := copyExtractedFiles(srcRoot, dstRoot, files); err != nil {
-		t.Fatalf("copyExtractedFiles failed: %v", err)
-	}
-	if got := firstWindowsExecutable(files); got != "bin/tool.exe" {
-		t.Fatalf("expected first exe, got %q", got)
-	}
-	if _, err := os.Stat(filepath.Join(dstRoot, "bin", "tool.exe")); err != nil {
-		t.Fatalf("copied exe missing: %v", err)
-	}
-	if err := copyExtractedFiles(srcRoot, dstRoot, []string{"../escape.exe"}); err == nil {
-		t.Fatal("expected unsafe archive path error")
-	}
-}
-
-func TestUninstallPortableAndAppImage(t *testing.T) {
-	tmpDir := t.TempDir()
-	binDir := filepath.Join(tmpDir, "bin")
-	if err := os.MkdirAll(binDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	installer := NewInstaller(binDir)
-
-	appImagePath := filepath.Join(binDir, "app")
-	if err := os.WriteFile(appImagePath, []byte("appimage"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := installer.Uninstall("app", config.InstallTypeAppImage, ""); err != nil {
-		t.Fatalf("uninstall appimage failed: %v", err)
-	}
-	if _, err := os.Stat(appImagePath); !os.IsNotExist(err) {
-		t.Fatal("expected appimage removed")
-	}
-
-	installRoot := filepath.Join(tmpDir, "packages", "tool", "v1")
-	exposedPath := filepath.Join(binDir, "tool.exe")
-	if err := os.MkdirAll(installRoot, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(exposedPath, []byte("exe"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := installer.uninstallWindowsPortable("tool", UninstallMetadata{
-		InstallRoot: installRoot,
-		ExposedPath: exposedPath,
-	}); err != nil {
-		t.Fatalf("uninstall windows portable failed: %v", err)
-	}
-	if _, err := os.Stat(exposedPath); !os.IsNotExist(err) {
-		t.Fatal("expected exposed exe removed")
-	}
-	if _, err := os.Stat(installRoot); !os.IsNotExist(err) {
-		t.Fatal("expected install root removed")
-	}
-}
-
-func TestVersionedSymlinkAndRollbackHelpers(t *testing.T) {
-	tmpDir := t.TempDir()
-	binDir := filepath.Join(tmpDir, "bin")
-	if err := os.MkdirAll(binDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	current := filepath.Join(binDir, "tool")
-	if err := os.WriteFile(current, []byte("v1"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	versioned, err := CreateVersionedSymlink(binDir, "tool", "v1.0.0", current)
-	if err != nil {
-		t.Fatalf("CreateVersionedSymlink failed: %v", err)
-	}
-	if _, err := os.Stat(versioned); err != nil {
-		t.Fatalf("versioned binary missing: %v", err)
-	}
-	if err := UninstallVersioned(current, versioned); err != nil {
-		t.Fatalf("UninstallVersioned failed: %v", err)
-	}
-	if _, err := os.Stat(versioned); !os.IsNotExist(err) {
-		t.Fatal("expected versioned binary removed")
-	}
-
-	backup := filepath.Join(tmpDir, "missing.bak")
-	if err := RestoreFile("", current); err != nil {
-		t.Fatalf("empty restore should be no-op: %v", err)
-	}
-	if err := RemoveBackup(backup); err != nil {
-		t.Fatalf("missing backup removal should be no-op: %v", err)
-	}
-	if err := os.WriteFile(backup, []byte("backup"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := RemoveBackup(backup); err != nil {
-		t.Fatalf("RemoveBackup failed: %v", err)
-	}
-
-	if _, err := CreateVersionedSymlink(binDir, "missing", "v1.0.0", filepath.Join(binDir, "missing")); err == nil {
-		t.Fatal("expected missing current binary error")
-	}
-
-	badVersioned := filepath.Join(tmpDir, "dir-versioned")
-	if err := os.MkdirAll(filepath.Join(badVersioned, "child"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := UninstallVersioned("", badVersioned); err == nil {
-		t.Fatal("expected remove non-empty directory error")
-	}
-}
-
-func TestDetectPackageTypeAllKnownTypes(t *testing.T) {
-	tests := map[string]string{
-		"tool.deb": "deb",
-		"tool.rpm": "rpm",
-		"tool.msi": "msi",
-		"tool.apk": "apk",
-		"tool.dmg": "dmg",
-		"tool.zip": "",
-	}
-	for name, want := range tests {
-		if got := DetectPackageType(name); got != want {
-			t.Fatalf("DetectPackageType(%q) = %q, want %q", name, got, want)
-		}
-	}
-}
-
-func TestInstallWindowsPortableSingleExe(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("windows portable install path is only active on Windows")
-	}
-
-	tmpDir := t.TempDir()
-	oldLocalAppData := os.Getenv("LOCALAPPDATA")
-	oldHome := os.Getenv("HOME")
-	os.Setenv("LOCALAPPDATA", tmpDir)
-	os.Setenv("HOME", tmpDir)
-	t.Cleanup(func() {
-		os.Setenv("LOCALAPPDATA", oldLocalAppData)
-		os.Setenv("HOME", oldHome)
-	})
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("exe payload"))
-	}))
-	defer server.Close()
-
-	installer := NewInstaller(filepath.Join(tmpDir, "bin"))
-	release := &github.ReleaseInfo{TagName: "v1.0.0", Owner: "owner", Repo: "repo"}
-	asset := &github.AssetInfo{Name: "tool.exe", DownloadURL: server.URL}
-
-	result, err := installer.Install("tool", release, asset)
-	if err != nil {
-		t.Fatalf("Install failed: %v", err)
-	}
-	if result.InstallRoot == "" || result.ExposedPath == "" || result.VersionedBinaryPath == "" {
-		t.Fatalf("expected windows install metadata: %+v", result)
-	}
-	if _, err := os.Stat(result.ExposedPath); err != nil {
-		t.Fatalf("expected exposed executable: %v", err)
-	}
-	if _, err := os.Stat(result.VersionedBinaryPath); err != nil {
-		t.Fatalf("expected versioned executable: %v", err)
-	}
-}
-
-func TestExtractDebPackageName(t *testing.T) {
-	// Create a minimal deb file structure for testing
-	// Since we can't easily create a real deb file, test the fallback parsing
-	tmpDir := t.TempDir()
-
-	// Test with a filename that can be parsed
-	testCases := []struct {
-		filename     string
-		expectedName string
-	}{
-		{"fresh-editor_0.1.98-1_amd64.deb", "fresh-editor"},
-		{"myapp_1.2.3_amd64.deb", "myapp"},
-		{"complex-name_0.1.0-rc1_arm64.deb", "complex-name"},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.filename, func(t *testing.T) {
-			// Since dpkg-deb may not be available in test env, test fallback parsing
-			// Create a mock deb file path
-			debPath := filepath.Join(tmpDir, tc.filename)
-
-			// Write minimal content (not a real deb, just for path parsing)
-			if err := os.WriteFile(debPath, []byte("test"), 0644); err != nil {
-				t.Fatalf("failed to create test file: %v", err)
-			}
-
-			restore := mockInstallExec(t)
-			// Force dpkg-deb failure so extractDebPackageName exercises filename fallback.
-			execCommandFunc = func(string, ...string) *exec.Cmd {
-				return fakeInstallCommand("fail")
-			}
-			got := extractDebPackageName(debPath)
-			restore()
-			if got != tc.expectedName {
-				t.Errorf("expected %s, got %s", tc.expectedName, got)
-			}
-		})
-	}
-}
-
-func TestUninstallSystemPackageWithName(t *testing.T) {
-	// This test verifies that the Uninstall function signature is correct
-	// The actual system package uninstall is tested manually or via integration tests
-	installer := NewInstaller("/tmp/bin")
-
-	// Verify the function signature accepts systemPkgName
-	// This is a compile-time check, not a runtime test
-	_ = func() {
-		installer.Uninstall("test", config.InstallTypeSystem, "actual-pkg-name")
-		installer.Uninstall("test", config.InstallTypeBinary, "")
-	}
-}
-
-func TestInstallAppImage_UsesDownloadFile(t *testing.T) {
-	tmpDir := t.TempDir()
-	installer := NewInstaller(tmpDir)
-
-	orig := downloadFileFunc
-	t.Cleanup(func() { downloadFileFunc = orig })
-	downloadFileFunc = func(url, path string) error {
-		return os.WriteFile(path, []byte("appimage"), 0755)
-	}
-
-	release := &github.ReleaseInfo{
-		TagName: "v1.0.0",
-		Owner:   "owner",
-		Repo:    "repo",
-	}
-	asset := &github.AssetInfo{
-		Name:        "tool.AppImage",
-		DownloadURL: "http://example.com/tool.AppImage",
-	}
-
-	result, err := installer.Install("tool", release, asset)
-	if err != nil {
-		t.Fatalf("install appimage failed: %v", err)
-	}
-	if result.InstallType != config.InstallTypeAppImage {
-		t.Fatalf("expected appimage install type, got %s", result.InstallType)
-	}
-	if result.BinaryPath == "" {
-		t.Fatal("expected binary path to be set")
-	}
-}
-
-func TestInstallAppImageCopyFailure(t *testing.T) {
-	tmpDir := t.TempDir()
-	binFile := filepath.Join(tmpDir, "bin-file")
-	if err := os.WriteFile(binFile, []byte("not a dir"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	installer := NewInstaller(binFile)
-
-	orig := downloadFileFunc
-	t.Cleanup(func() { downloadFileFunc = orig })
-	downloadFileFunc = func(url, path string) error {
-		return os.WriteFile(path, []byte("appimage"), 0755)
-	}
-
-	release := &github.ReleaseInfo{TagName: "v1.0.0", Owner: "o", Repo: "r"}
-	asset := &github.AssetInfo{Name: "tool.AppImage", DownloadURL: "http://example.com/tool.AppImage"}
-	if _, err := installer.installAppImage("tool", release, asset, binFile); err == nil {
-		t.Fatal("expected AppImage copy failure")
-	}
-}
-
-func TestInstallSystemPackage_UsesDownloadFile(t *testing.T) {
-	tmpDir := t.TempDir()
-	installer := NewInstaller(tmpDir)
-
-	sentinel := errors.New("download failed")
-	orig := downloadFileFunc
-	t.Cleanup(func() { downloadFileFunc = orig })
-	downloadFileFunc = func(url, path string) error {
-		return sentinel
-	}
-
-	release := &github.ReleaseInfo{
-		TagName: "v1.0.0",
-		Owner:   "owner",
-		Repo:    "repo",
-	}
-	asset := &github.AssetInfo{
-		Name:        "tool_1.0.0_amd64.deb",
-		DownloadURL: "http://example.com/tool.deb",
-	}
-
-	_, err := installer.installSystemPackage("tool", release, asset, "deb", "/tmp")
-	if !errors.Is(err, sentinel) {
-		t.Fatalf("expected download error, got %v", err)
-	}
-}
-
-func TestInstallSystemPackageSuccessAndUnsupported(t *testing.T) {
-	tmpDir := t.TempDir()
-	installer := NewInstaller(tmpDir)
-	restore := mockInstallExec(t)
-	defer restore()
-
-	origDownload := downloadFileFunc
-	downloadFileFunc = func(url, path string) error {
-		return os.WriteFile(path, []byte("package"), 0644)
-	}
-	t.Cleanup(func() { downloadFileFunc = origDownload })
-
-	release := &github.ReleaseInfo{TagName: "v1.0.0", Owner: "owner", Repo: "repo"}
-	deb := &github.AssetInfo{Name: "tool_1.0.0_amd64.deb", DownloadURL: "http://example.com/tool.deb"}
-	result, err := installer.installSystemPackage("tool", release, deb, "deb", tmpDir)
-	if err != nil {
-		t.Fatalf("installSystemPackage deb failed: %v", err)
-	}
-	if result.InstallType != config.InstallTypeSystem || result.SystemPkgName != "pkg-from-dpkg" {
-		t.Fatalf("unexpected result: %+v", result)
-	}
-	if _, err := os.Stat(filepath.Join(tmpDir, deb.Name)); !os.IsNotExist(err) {
-		t.Fatalf("expected package file cleaned up, got %v", err)
-	}
-
-	rpm := &github.AssetInfo{Name: "tool.rpm", DownloadURL: "http://example.com/tool.rpm"}
-	result, err = installer.installSystemPackage("tool", release, rpm, "rpm", tmpDir)
-	if err != nil {
-		t.Fatalf("installSystemPackage rpm failed: %v", err)
-	}
-	if result.SystemPkgName != "tool" {
-		t.Fatalf("expected rpm package name fallback, got %+v", result)
-	}
-
-	if _, err := installer.installSystemPackage("tool", release, deb, "apk", tmpDir); err == nil {
-		t.Fatal("expected unsupported package type error")
-	}
-}
-
-func TestInstallSystemPackageNonRootAndYumFallback(t *testing.T) {
-	tmpDir := t.TempDir()
-	installer := NewInstaller(tmpDir)
-	restore := mockInstallExec(t)
-	defer restore()
-
-	getuidFunc = func() int { return 1000 }
-	execLookPathFunc = func(name string) (string, error) {
-		switch name {
-		case "dnf":
-			return "", os.ErrNotExist
-		case "yum", "sudo":
-			return name, nil
-		default:
-			return "", os.ErrNotExist
-		}
-	}
-	origDownload := downloadFileFunc
-	downloadFileFunc = func(url, path string) error {
-		return os.WriteFile(path, []byte("package"), 0644)
-	}
-	t.Cleanup(func() { downloadFileFunc = origDownload })
-
-	release := &github.ReleaseInfo{TagName: "v1.0.0", Owner: "owner", Repo: "repo"}
-	asset := &github.AssetInfo{Name: "tool.rpm", DownloadURL: "http://example.com/tool.rpm"}
-	if _, err := installer.installSystemPackage("tool", release, asset, "rpm", tmpDir); err != nil {
-		t.Fatalf("non-root rpm install failed: %v", err)
-	}
-}
-
-func TestUninstallSystemPackageBranches(t *testing.T) {
-	installer := NewInstaller(t.TempDir())
-	restore := mockInstallExec(t)
-	defer restore()
-
-	if err := installer.uninstallSystemPackage("tool", "system-tool"); err != nil {
-		t.Fatalf("uninstall system package failed: %v", err)
-	}
-
-	getuidFunc = func() int { return 1000 }
-	if err := installer.uninstallSystemPackage("tool", "system-tool"); err != nil {
-		t.Fatalf("non-root uninstall system package failed: %v", err)
-	}
-	getuidFunc = func() int { return 0 }
-
-	origLookPath := execLookPathFunc
-	execLookPathFunc = func(string) (string, error) { return "", os.ErrNotExist }
-	if err := installer.uninstallSystemPackage("tool", ""); err == nil {
-		t.Fatal("expected no package manager error")
-	}
-	execLookPathFunc = origLookPath
-}
-
-func TestUninstallDispatchForWindowsTypes(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("windows uninstall dispatch is only active on Windows")
-	}
-	installer := NewInstaller(t.TempDir())
-	restore := mockInstallExec(t)
-	defer restore()
-
-	if err := installer.Uninstall("tool", config.InstallTypeWindowsMSI, "", UninstallMetadata{ProductCode: "{PRODUCT-CODE}"}); err != nil {
-		t.Fatalf("windows MSI uninstall dispatch failed: %v", err)
-	}
-	if err := installer.Uninstall("tool", config.InstallTypeWindowsInstaller, ""); err != nil {
-		t.Fatalf("windows installer uninstall dispatch failed: %v", err)
-	}
-}
-
-func TestSudoRunRootAndCached(t *testing.T) {
-	restore := mockInstallExec(t)
-	defer restore()
-
-	if err := SudoRun("echo", "ok"); err != nil {
-		t.Fatalf("root SudoRun failed: %v", err)
-	}
-
-	getuidFunc = func() int { return 1000 }
-	if err := SudoRun("echo", "ok"); err != nil {
-		t.Fatalf("cached SudoRun failed: %v", err)
-	}
-
-	execLookPathFunc = func(string) (string, error) { return "", os.ErrNotExist }
-	if err := SudoRun("echo", "ok"); err == nil {
-		t.Fatal("expected sudo missing error")
-	}
-}
-
-func TestSudoRunPasswordPromptBranch(t *testing.T) {
-	restore := mockInstallExec(t)
-	defer restore()
-
-	getuidFunc = func() int { return 1000 }
-	execCommandFunc = func(command string, args ...string) *exec.Cmd {
-		if command == "sudo" && len(args) >= 2 && args[0] == "-n" && args[1] == "true" {
-			return fakeInstallCommand("fail")
-		}
-		return fakeInstallCommand(command, args...)
-	}
-	origReadPassword := termReadPasswordFunc
-	termReadPasswordFunc = func(int) ([]byte, error) { return []byte("password"), nil }
-	defer func() { termReadPasswordFunc = origReadPassword }()
-
-	if err := SudoRun("echo", "ok"); err != nil {
-		t.Fatalf("password prompt SudoRun failed: %v", err)
-	}
-}
-
-func TestInstallWindowsMSIAndInstaller(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("windows installer paths are only active on Windows")
-	}
-	tmpDir := t.TempDir()
-	oldHome := os.Getenv("HOME")
-	oldLocalAppData := os.Getenv("LOCALAPPDATA")
-	os.Setenv("HOME", tmpDir)
-	os.Setenv("LOCALAPPDATA", tmpDir)
-	t.Cleanup(func() {
-		os.Setenv("HOME", oldHome)
-		os.Setenv("LOCALAPPDATA", oldLocalAppData)
-	})
-	restore := mockInstallExec(t)
-	defer restore()
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("installer"))
-	}))
-	defer server.Close()
-
-	installer := NewInstaller(filepath.Join(tmpDir, "bin"))
-	release := &github.ReleaseInfo{TagName: "v1.0.0", Owner: "owner", Repo: "repo"}
-	msiResult, err := installer.Install("tool", release, &github.AssetInfo{Name: "tool.msi", DownloadURL: server.URL})
-	if err != nil {
-		t.Fatalf("MSI install failed: %v", err)
-	}
-	if msiResult.InstallType != config.InstallTypeWindowsMSI || msiResult.ProductCode == "" {
-		t.Fatalf("unexpected MSI result: %+v", msiResult)
-	}
-
-	installerResult, err := installer.Install("tool", release, &github.AssetInfo{Name: "setup.exe", DownloadURL: server.URL}, "installer")
-	if err != nil {
-		t.Fatalf("interactive installer failed: %v", err)
-	}
-	if installerResult.InstallType != config.InstallTypeWindowsInstaller {
-		t.Fatalf("unexpected installer result: %+v", installerResult)
-	}
-	if err := installer.uninstallWindowsMSI("tool", "{PRODUCT-CODE}"); err != nil {
-		t.Fatalf("MSI uninstall failed: %v", err)
-	}
-	if err := installer.uninstallWindowsInstaller("tool"); err != nil {
-		t.Fatalf("installer uninstall state cleanup failed: %v", err)
-	}
-	if err := installer.uninstallWindowsMSI("tool", ""); err == nil {
-		t.Fatal("expected missing product code error")
-	}
-}
-
-func TestWindowsInstallerErrorBranches(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("windows installer paths are only active on Windows")
-	}
-	tmpDir := t.TempDir()
-	oldHome := os.Getenv("HOME")
-	oldLocalAppData := os.Getenv("LOCALAPPDATA")
-	os.Setenv("HOME", tmpDir)
-	os.Setenv("LOCALAPPDATA", tmpDir)
-	t.Cleanup(func() {
-		os.Setenv("HOME", oldHome)
-		os.Setenv("LOCALAPPDATA", oldLocalAppData)
-	})
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("payload"))
-	}))
-	defer server.Close()
-
-	installer := NewInstaller(filepath.Join(tmpDir, "bin"))
-	release := &github.ReleaseInfo{TagName: "v1.0.0", Owner: "owner", Repo: "repo"}
-
-	restore := mockInstallExec(t)
-	execCommandFunc = func(command string, args ...string) *exec.Cmd {
-		if command == "powershell.exe" {
-			return fakeInstallCommand("fail")
-		}
-		return fakeInstallCommand(command, args...)
-	}
-	if _, err := installer.Install("tool", release, &github.AssetInfo{Name: "tool.msi", DownloadURL: server.URL}); err == nil {
-		t.Fatal("expected MSI product code read failure")
-	}
-	restore()
-
-	restore = mockInstallExec(t)
-	execCommandFunc = func(command string, args ...string) *exec.Cmd {
-		if strings.HasSuffix(strings.ToLower(command), ".exe") {
-			return fakeInstallCommand("fail")
-		}
-		return fakeInstallCommand(command, args...)
-	}
-	if _, err := installer.Install("tool", release, &github.AssetInfo{Name: "setup.exe", DownloadURL: server.URL}, "installer"); err == nil {
-		t.Fatal("expected interactive installer failure")
-	}
-	restore()
-
-	if _, err := installer.Install("tool", release, &github.AssetInfo{Name: "readme.txt", DownloadURL: server.URL}); err == nil {
-		t.Fatal("expected no executable found error")
-	}
-}
-
-func TestCopyFileErrorBranches(t *testing.T) {
-	tmpDir := t.TempDir()
-	if err := copyFile(filepath.Join(tmpDir, "missing"), filepath.Join(tmpDir, "dst")); err == nil {
-		t.Fatal("expected missing source error")
-	}
-
-	src := filepath.Join(tmpDir, "src")
-	if err := os.WriteFile(src, []byte("data"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := copyFile(src, tmpDir); err == nil {
-		t.Fatal("expected create destination error")
-	}
-}
-
-func TestWindowsHelperEdgeBranches(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("windows helper branch coverage is only meaningful on Windows")
-	}
-	oldLocalAppData := os.Getenv("LOCALAPPDATA")
-	os.Unsetenv("LOCALAPPDATA")
-	t.Cleanup(func() { os.Setenv("LOCALAPPDATA", oldLocalAppData) })
-	if root := WindowsInstallRoot("", ""); !strings.Contains(root, filepath.Join("deca", "packages", "_", "_")) {
-		t.Fatalf("unexpected fallback root: %s", root)
-	}
-	if got := firstWindowsExecutable([]string{"README.md"}); got != "" {
-		t.Fatalf("expected no executable, got %q", got)
-	}
-
-	srcRoot := t.TempDir()
-	dstRoot := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(srcRoot, "docs"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := copyExtractedFiles(srcRoot, dstRoot, []string{"docs"}); err != nil {
-		t.Fatalf("copy directory entry failed: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dstRoot, "docs")); err != nil {
-		t.Fatalf("expected copied directory: %v", err)
-	}
-
-	installer := NewInstaller(t.TempDir())
-	if err := installer.uninstallWindowsPortable("missing", UninstallMetadata{}); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected not exist for missing portable uninstall, got %v", err)
-	}
-
-	if _, err := exposeWindowsExecutable(filepath.Join(t.TempDir(), "missing.exe"), filepath.Join(t.TempDir(), "bin", "tool.exe")); err == nil {
-		t.Fatal("expected expose missing target error")
-	}
-}
-
-func TestUninstallBinaryWindowsNoExtensionFallback(t *testing.T) {
-	restoreRuntime := mockRuntime("windows", "amd64")
-	defer restoreRuntime()
-
-	tmpDir := t.TempDir()
-	installer := NewInstaller(tmpDir)
-	pathNoExt := filepath.Join(tmpDir, "tool")
-	if err := os.WriteFile(pathNoExt, []byte("exe"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := installer.uninstallBinary("tool"); err != nil {
-		t.Fatalf("expected no-extension fallback removal: %v", err)
-	}
-	if _, err := os.Stat(pathNoExt); !os.IsNotExist(err) {
-		t.Fatalf("expected no-extension binary removed, got %v", err)
-	}
-}
-
-func TestRegression_Install_PermissionDeniedOnExistingTarget(t *testing.T) {
-	tmpDir := t.TempDir()
-	binDir := filepath.Join(tmpDir, "bin")
-	if err := os.MkdirAll(binDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	installer := NewInstaller(binDir)
-
-	orig := downloadFileFunc
-	t.Cleanup(func() { downloadFileFunc = orig })
-	downloadFileFunc = func(url, path string) error {
-		return os.WriteFile(path, []byte("appimage"), 0755)
-	}
-
-	targetPath := filepath.Join(binDir, "tool")
-	if err := os.WriteFile(targetPath, []byte("old"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(binDir, 0555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(binDir, 0755) })
-
-	release := &github.ReleaseInfo{TagName: "v1.0.0", Owner: "o", Repo: "r"}
-	asset := &github.AssetInfo{Name: "tool.AppImage", DownloadURL: "http://example.com/tool.AppImage"}
-
-	_, err := installer.Install("tool", release, asset)
-	if err == nil {
-		t.Skip("permission semantics vary when tests run as privileged user")
-	}
-	if !errors.Is(err, os.ErrPermission) {
-		t.Fatalf("expected permission error, got %v", err)
-	}
-}
-
-func TestInstallAppImage_DownloadFailureUsesErrorsIs(t *testing.T) {
-	tmpDir := t.TempDir()
-	installer := NewInstaller(tmpDir)
-
-	orig := downloadFileFunc
-	t.Cleanup(func() { downloadFileFunc = orig })
-	downloadFileFunc = func(url, path string) error { return os.ErrPermission }
-
-	release := &github.ReleaseInfo{TagName: "v1.0.0", Owner: "o", Repo: "r"}
-	asset := &github.AssetInfo{Name: "tool.AppImage", DownloadURL: "http://example.com/tool.AppImage"}
-
-	_, err := installer.Install("tool", release, asset)
-	if err == nil {
-		t.Fatal("expected error")
-	}
-	if !errors.Is(err, os.ErrPermission) {
-		t.Fatalf("expected wrapped permission error, got %v", err)
-	}
-}
-
-func mockInstallExec(t *testing.T) func() {
-	t.Helper()
-	origCommand := execCommandFunc
-	origLookPath := execLookPathFunc
-	origGetuid := getuidFunc
-	execCommandFunc = fakeInstallCommand
-	execLookPathFunc = func(name string) (string, error) {
-		switch name {
-		case "dnf", "yum", "apt", "sudo":
-			return name, nil
-		default:
-			return "", os.ErrNotExist
-		}
-	}
-	getuidFunc = func() int { return 0 }
-	return func() {
-		execCommandFunc = origCommand
-		execLookPathFunc = origLookPath
-		getuidFunc = origGetuid
-	}
-}
-
-func fakeInstallCommand(command string, args ...string) *exec.Cmd {
-	allArgs := append([]string{"-test.run=TestInstallHelperProcess", "--", command}, args...)
-	cmd := exec.Command(os.Args[0], allArgs...)
-	cmd.Env = append(os.Environ(), "GO_WANT_INSTALL_HELPER_PROCESS=1")
-	return cmd
-}
-
-func TestInstallHelperProcess(t *testing.T) {
-	if os.Getenv("GO_WANT_INSTALL_HELPER_PROCESS") != "1" {
-		return
-	}
-	args := os.Args
-	sep := 0
-	for i, arg := range args {
-		if arg == "--" {
-			sep = i
-			break
-		}
-	}
-	if sep == 0 || sep+1 >= len(args) {
-		os.Exit(2)
-	}
-	command := args[sep+1]
-	switch command {
-	case "fail":
-		os.Exit(1)
-	case "dpkg-deb":
-		_, _ = os.Stdout.WriteString("pkg-from-dpkg\n")
-	case "sudo", "apt", "dnf", "yum", "msiexec", "echo":
-	case "powershell.exe":
-		_, _ = os.Stdout.WriteString("{PRODUCT-CODE}\n")
-	default:
-		// Treat downloaded interactive installer paths as successful commands.
-	}
-	os.Exit(0)
-}
-
-func mockRuntime(goos, goarch string) func() {
-	origGOOS := runtimeGOOS
-	origGOARCH := runtimeGOARCH
-	runtimeGOOS = goos
-	runtimeGOARCH = goarch
-	return func() {
-		runtimeGOOS = origGOOS
-		runtimeGOARCH = origGOARCH
-	}
-}
-
-type tarTestFile struct {
-	content string
-	mode    int64
-}
-
-func tarGzInstallBytes(t *testing.T, files map[string]tarTestFile) []byte {
+func buildTestTarGz(t *testing.T, files map[string][]byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gw)
-	for name, file := range files {
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for name, data := range files {
 		if err := tw.WriteHeader(&tar.Header{
 			Name: name,
-			Mode: file.mode,
-			Size: int64(len(file.content)),
+			Mode: 0755,
+			Size: int64(len(data)),
 		}); err != nil {
-			t.Fatalf("write tar header: %v", err)
+			t.Fatal(err)
 		}
-		if _, err := tw.Write([]byte(file.content)); err != nil {
-			t.Fatalf("write tar content: %v", err)
+		if _, err := tw.Write(data); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if err := tw.Close(); err != nil {
-		t.Fatalf("close tar: %v", err)
+		t.Fatal(err)
 	}
-	if err := gw.Close(); err != nil {
-		t.Fatalf("close gzip: %v", err)
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
 	}
 	return buf.Bytes()
+}
+
+func newTestInstaller(t *testing.T) (*Installer, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	storeDir := filepath.Join(root, "store")
+	f := download.NewFetcher(cache.NewCacheAt(filepath.Join(root, "cache")))
+	f.ShowProgress = false
+	return NewInstallerWithOptions(binDir, storeDir, f), binDir, storeDir
+}
+
+func TestInstallPortableStoreExposeMultiBinUpgradeAndUninstall(t *testing.T) {
+	v1Tar := buildTestTarGz(t, map[string][]byte{
+		"bin/rg":        []byte("#!/bin/sh\necho rg-v1\n"),
+		"bin/rg-helper": []byte("#!/bin/sh\necho helper-v1\n"),
+		"share/doc.txt": []byte("docs"),
+	})
+	v2Tar := buildTestTarGz(t, map[string][]byte{
+		"bin/rg":        []byte("#!/bin/sh\necho rg-v2\n"),
+		"bin/rg-helper": []byte("#!/bin/sh\necho helper-v2\n"),
+	})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rg-v1.tar.gz":
+			_, _ = w.Write(v1Tar)
+		case "/rg-v2.tar.gz":
+			_, _ = w.Write(v2Tar)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	inst, binDir, _ := newTestInstaller(t)
+
+	// Install v1 with multiple bins + rename mapping + versioned alias
+	rel1 := &github.ReleaseInfo{Owner: "BurntSushi", Repo: "ripgrep", TagName: "v1.0.0"}
+	asset1 := &github.AssetInfo{Name: "rg-v1.tar.gz", DownloadURL: server.URL + "/rg-v1.tar.gz"}
+
+	res1, err := inst.InstallWithOptions(context.Background(), "ripgrep", rel1, asset1, InstallOptions{
+		Bins:      []string{"bin/rg:rg", "rg-helper"},
+		Versioned: true,
+	})
+	if err != nil {
+		t.Fatalf("Install v1 failed: %v", err)
+	}
+	if res1.InstallType != config.InstallTypeBinary || res1.LinkType != "symlink" {
+		t.Fatalf("unexpected res1 metadata: %+v", res1)
+	}
+	if len(res1.ExposedBins) != 2 {
+		t.Fatalf("expected 2 exposed bins, got %v", res1.ExposedBins)
+	}
+	if res1.VersionedBinaryPath == "" {
+		t.Fatal("expected versioned alias path")
+	}
+
+	// Verify intact on disk
+	statePkg1 := config.InstalledPackage{
+		InstallType:         res1.InstallType,
+		InstallRoot:         res1.InstallRoot,
+		ExposedPath:         res1.ExposedPath,
+		ExposedBins:         res1.ExposedBins,
+		VersionedBinaryPath: res1.VersionedBinaryPath,
+	}
+	if !inst.Verify("ripgrep", statePkg1) {
+		t.Fatal("expected Verify=true after install")
+	}
+
+	// Verify symlink target actually exists and points into store
+	target, err := os.Readlink(filepath.Join(binDir, "rg"))
+	if err != nil || !strings.HasPrefix(target, res1.InstallRoot) {
+		t.Fatalf("expected rg symlink into %s, got %q (err=%v)", res1.InstallRoot, target, err)
+	}
+
+	// Upgrade to v2 and cleanup old version
+	rel2 := &github.ReleaseInfo{Owner: "BurntSushi", Repo: "ripgrep", TagName: "v2.0.0"}
+	asset2 := &github.AssetInfo{Name: "rg-v2.tar.gz", DownloadURL: server.URL + "/rg-v2.tar.gz"}
+	res2, err := inst.InstallWithOptions(context.Background(), "ripgrep", rel2, asset2, InstallOptions{
+		Bins: []string{"bin/rg:rg", "rg-helper"},
+	})
+	if err != nil {
+		t.Fatalf("Install v2 failed: %v", err)
+	}
+	inst.CleanupOldVersion(res1.InstallRoot, res2.InstallRoot)
+	if _, err := os.Stat(res1.InstallRoot); !os.IsNotExist(err) {
+		t.Fatalf("expected old install root %s removed", res1.InstallRoot)
+	}
+
+	// Uninstall v2 and verify all exposed bins + store dir removed
+	err = inst.Uninstall("ripgrep", res2.InstallType, "", UninstallMetadata{
+		InstallRoot:         res2.InstallRoot,
+		ExposedPath:         res2.ExposedPath,
+		ExposedBins:         res2.ExposedBins,
+		VersionedBinaryPath: res1.VersionedBinaryPath,
+	})
+	if err != nil {
+		t.Fatalf("Uninstall failed: %v", err)
+	}
+	if inst.Verify("ripgrep", config.InstalledPackage{
+		InstallType: res2.InstallType,
+		ExposedBins: res2.ExposedBins,
+	}) {
+		t.Fatal("expected Verify=false after uninstall")
+	}
+	if _, err := os.Stat(res2.InstallRoot); !os.IsNotExist(err) {
+		t.Fatal("expected store dir removed after uninstall")
+	}
+}
+
+func TestInstallAppImageAndVerifyBrokenSymlink(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("#!/bin/sh\necho appimage\n"))
+	}))
+	defer server.Close()
+
+	inst, binDir, _ := newTestInstaller(t)
+	rel := &github.ReleaseInfo{Owner: "owner", Repo: "myapp", TagName: "v1.2.3"}
+	asset := &github.AssetInfo{Name: "MyApp-x86_64.AppImage", DownloadURL: server.URL + "/MyApp.AppImage"}
+
+	res, err := inst.InstallWithOptions(context.Background(), "myapp", rel, asset, InstallOptions{Versioned: true})
+	if err != nil {
+		t.Fatalf("AppImage install failed: %v", err)
+	}
+	if res.InstallType != config.InstallTypeAppImage || res.ExposedPath != filepath.Join(binDir, "myapp") {
+		t.Fatalf("unexpected AppImage result: %+v", res)
+	}
+
+	// Simulate broken symlink by removing store root
+	_ = os.RemoveAll(res.InstallRoot)
+	if inst.Verify("myapp", config.InstalledPackage{
+		InstallType: config.InstallTypeAppImage,
+		ExposedBins: res.ExposedBins,
+	}) {
+		t.Fatal("expected Verify=false when symlink target is deleted")
+	}
+}
+
+func TestInstallAndUninstallSystemPackage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("fake-pkg"))
+	}))
+	defer server.Close()
+
+	origExec := execCommandFunc
+	origLookPath := execLookPathFunc
+	origUID := getuidFunc
+	defer func() {
+		execCommandFunc = origExec
+		execLookPathFunc = origLookPath
+		getuidFunc = origUID
+	}()
+
+	var commands []string
+	execCommandFunc = func(name string, args ...string) *exec.Cmd {
+		commands = append(commands, name+" "+strings.Join(args, " "))
+		if name == "dpkg-deb" {
+			return exec.Command("sh", "-c", "printf 'fresh-editor\n'")
+		}
+		if name == "rpm" {
+			return exec.Command("sh", "-c", "printf 'fresh-rpm\n'")
+		}
+		return exec.Command("true")
+	}
+	execLookPathFunc = func(file string) (string, error) {
+		if file == "dnf" || file == "apt" || file == "sudo" {
+			return "/usr/bin/" + file, nil
+		}
+		return "", exec.ErrNotFound
+	}
+	getuidFunc = func() int { return 0 }
+
+	inst, _, _ := newTestInstaller(t)
+
+	// .deb install + uninstall using recorded PackageManager
+	debRes, err := inst.Install("fresh", &github.ReleaseInfo{Owner: "o", Repo: "r", TagName: "v1"}, &github.AssetInfo{
+		Name:        "fresh_1.0_amd64.deb",
+		DownloadURL: server.URL + "/fresh.deb",
+	})
+	if err != nil {
+		t.Fatalf("deb install failed: %v", err)
+	}
+	if debRes.SystemPkgName != "fresh-editor" || debRes.PackageManager != "apt" {
+		t.Fatalf("unexpected deb result: %+v", debRes)
+	}
+	if err := inst.Uninstall("fresh", config.InstallTypeSystem, debRes.SystemPkgName, UninstallMetadata{
+		PackageManager: debRes.PackageManager,
+	}); err != nil {
+		t.Fatalf("deb uninstall failed: %v", err)
+	}
+
+	// .rpm install
+	rpmRes, err := inst.Install("fresh", &github.ReleaseInfo{Owner: "o", Repo: "r", TagName: "v1"}, &github.AssetInfo{
+		Name:        "fresh-1.0.x86_64.rpm",
+		DownloadURL: server.URL + "/fresh.rpm",
+	})
+	if err != nil {
+		t.Fatalf("rpm install failed: %v", err)
+	}
+	if rpmRes.SystemPkgName != "fresh-rpm" || rpmRes.PackageManager != "dnf" {
+		t.Fatalf("unexpected rpm result: %+v", rpmRes)
+	}
+
+	// Verify recorded manager "apt" was used for deb uninstall even though dnf was present!
+	foundAptRemove := false
+	for _, c := range commands {
+		if strings.HasPrefix(c, "apt remove -y fresh-editor") {
+			foundAptRemove = true
+		}
+	}
+	if !foundAptRemove {
+		t.Fatalf("expected apt remove -y fresh-editor in commands: %v", commands)
+	}
+}
+
+func TestWindowsHelpersAndNonWindowsStubs(t *testing.T) {
+	modes := []struct {
+		asset, pref, want string
+		wantErr           bool
+	}{
+		{"tool.msi", "auto", "msi", false},
+		{"tool.exe", "auto", "portable", false},
+		{"tool.zip", "portable", "portable", false},
+		{"tool.msi", "msi", "msi", false},
+		{"tool.zip", "msi", "", true},
+		{"setup.exe", "installer", "installer", false},
+		{"setup.zip", "installer", "", true},
+		{"tool.exe", "bogus", "", true},
+	}
+	for _, tc := range modes {
+		got, err := resolveWindowsInstallMode(tc.asset, tc.pref)
+		if (err != nil) != tc.wantErr || got != tc.want {
+			t.Errorf("resolveWindowsInstallMode(%q, %q) = (%q, %v), want (%q, err=%v)", tc.asset, tc.pref, got, err, tc.want, tc.wantErr)
+		}
+	}
+
+	t.Setenv("LOCALAPPDATA", "/local/app")
+	if got := WindowsInstallRoot("tool", "v1.0/beta"); got != filepath.Join("/local/app", "deca", "packages", "tool", "v1.0_beta") {
+		t.Fatalf("WindowsInstallRoot = %q", got)
+	}
+
+	if got := firstWindowsExecutable([]string{"README.md", "bin/app.exe"}); got != "bin/app.exe" {
+		t.Fatalf("firstWindowsExecutable = %q", got)
+	}
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.exe")
+	dst := filepath.Join(dir, "bin", "dst.exe")
+	_ = os.WriteFile(src, []byte("exe"), 0755)
+	linkType, err := exposeWindowsExecutable(src, dst)
+	if err != nil || (linkType != "hardlink" && linkType != "copy") {
+		t.Fatalf("exposeWindowsExecutable failed: %q %v", linkType, err)
+	}
+
+	inst, _, _ := newTestInstaller(t)
+	if err := inst.Uninstall("msi", config.InstallTypeWindowsMSI, "", UninstallMetadata{ProductCode: "{1}"}); err == nil {
+		t.Fatal("expected non-windows MSI uninstall error")
+	}
+	if err := inst.Uninstall("gui", config.InstallTypeWindowsInstaller, ""); err == nil {
+		t.Fatal("expected non-windows installer uninstall error")
+	}
+}
+
+func TestDetectPackageTypeAndSudo(t *testing.T) {
+	if DetectPackageType("a.deb") != "deb" || DetectPackageType("a.rpm") != "rpm" ||
+		DetectPackageType("a.msi") != "msi" || DetectPackageType("a.apk") != "apk" ||
+		DetectPackageType("a.dmg") != "dmg" || DetectPackageType("a.tar.gz") != "" {
+		t.Fatal("DetectPackageType returned unexpected value")
+	}
+
+	origExec := execCommandFunc
+	origLookPath := execLookPathFunc
+	origUID := getuidFunc
+	origReadPass := termReadPasswordFunc
+	defer func() {
+		execCommandFunc = origExec
+		execLookPathFunc = origLookPath
+		getuidFunc = origUID
+		termReadPasswordFunc = origReadPass
+	}()
+
+	execCommandFunc = func(name string, args ...string) *exec.Cmd {
+		return exec.Command("true")
+	}
+	execLookPathFunc = func(file string) (string, error) { return "/usr/bin/sudo", nil }
+
+	getuidFunc = func() int { return 0 }
+	if err := SudoRun("echo", "ok"); err != nil {
+		t.Fatalf("SudoRun as root failed: %v", err)
+	}
+
+	getuidFunc = func() int { return 1000 }
+	if err := SudoRun("echo", "cached"); err != nil {
+		t.Fatalf("SudoRun cached failed: %v", err)
+	}
+
+	// Uncached sudo password path
+	callNum := 0
+	execCommandFunc = func(name string, args ...string) *exec.Cmd {
+		callNum++
+		if callNum == 1 && len(args) > 0 && args[0] == "-n" {
+			return exec.Command("false")
+		}
+		return exec.Command("cat")
+	}
+	termReadPasswordFunc = func(int) ([]byte, error) { return []byte("pw"), nil }
+	if err := SudoRun("echo", "prompted"); err != nil {
+		t.Fatalf("SudoRun prompted failed: %v", err)
+	}
+
+	execLookPathFunc = func(file string) (string, error) { return "", fmt.Errorf("missing") }
+	if err := SudoRun("echo", "nosudo"); err == nil {
+		t.Fatal("expected error when sudo unavailable")
+	}
+}
+
+func TestBinDirPATHAndVersionedSymlink(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	inst := NewInstaller(binDir)
+	if err := inst.EnsureBinDir(); err != nil {
+		t.Fatalf("EnsureBinDir failed: %v", err)
+	}
+
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	if !inst.BinDirInPATH() {
+		t.Fatal("expected binDir in PATH")
+	}
+
+	t.Setenv("SHELL", "/bin/bash")
+	if !strings.Contains(inst.AddToPATHInstructions(), ".bashrc") {
+		t.Fatalf("unexpected bash instructions: %s", inst.AddToPATHInstructions())
+	}
+	t.Setenv("SHELL", "/bin/zsh")
+	if !strings.Contains(inst.AddToPATHInstructions(), ".zshrc") {
+		t.Fatalf("unexpected zsh instructions: %s", inst.AddToPATHInstructions())
+	}
+	t.Setenv("SHELL", "/usr/bin/fish")
+	if !strings.Contains(inst.AddToPATHInstructions(), "fish_add_path") {
+		t.Fatalf("unexpected fish instructions: %s", inst.AddToPATHInstructions())
+	}
+
+	curBin := filepath.Join(binDir, "tool")
+	_ = os.WriteFile(curBin, []byte("bin"), 0755)
+	vPath, err := CreateVersionedSymlink(binDir, "tool", "v1.0.0", curBin)
+	if err != nil {
+		t.Fatalf("CreateVersionedSymlink failed: %v", err)
+	}
+	if err := UninstallVersioned(curBin, vPath); err != nil {
+		t.Fatalf("UninstallVersioned failed: %v", err)
+	}
+}
+
+func TestInstallerEdgeCasesAndRollbackSymlinks(t *testing.T) {
+	// Default installer options, storeDir/fetcher fallbacks
+	instDef := NewInstallerWithOptions(t.TempDir(), "", nil)
+	if instDef.storeDir() == "" || instDef.fetcher() == nil {
+		t.Fatal("expected non-empty default storeDir and fetcher")
+	}
+	bare := &Installer{BinDir: t.TempDir()}
+	if bare.storeDir() == "" || bare.fetcher() == nil {
+		t.Fatal("expected zero-value Installer defaults")
+	}
+
+	// repoSlug variants
+	if repoSlug(nil) != "" || repoSlug(&github.ReleaseInfo{Repo: "only"}) != "only" {
+		t.Fatal("unexpected repoSlug result")
+	}
+
+	// Rollback with symlink target
+	dir := t.TempDir()
+	realV1 := filepath.Join(dir, "v1")
+	realV2 := filepath.Join(dir, "v2")
+	_ = os.WriteFile(realV1, []byte("one"), 0755)
+	_ = os.WriteFile(realV2, []byte("two"), 0755)
+	linkPath := filepath.Join(dir, "tool")
+	_ = os.Symlink(realV1, linkPath)
+
+	bak, err := BackupFile(linkPath)
+	if err != nil {
+		t.Fatalf("BackupFile symlink failed: %v", err)
+	}
+	_, _ = exposeBinary(realV2, linkPath, "linux")
+	if err := RestoreFile(bak, linkPath); err != nil {
+		t.Fatalf("RestoreFile symlink failed: %v", err)
+	}
+	gotTarget, _ := os.Readlink(linkPath)
+	if gotTarget != realV1 {
+		t.Fatalf("expected symlink restored to %s, got %s", realV1, gotTarget)
+	}
+	if err := RemoveBackup(bak); err != nil {
+		t.Fatalf("RemoveBackup failed: %v", err)
+	}
+	if err := RemoveBackup(""); err != nil {
+		t.Fatalf("RemoveBackup empty failed: %v", err)
+	}
+	if err := RestoreFile("", linkPath); err != nil {
+		t.Fatalf("RestoreFile empty failed: %v", err)
+	}
+
+	// Copy extracted files with directory, symlink, and unsafe path
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(srcDir, "sub"), 0755)
+	_ = os.WriteFile(filepath.Join(srcDir, "sub", "f"), []byte("x"), 0644)
+	_ = os.Symlink("f", filepath.Join(srcDir, "sub", "link"))
+	if err := copyExtractedFiles(srcDir, dstDir, []string{"sub", "sub/f", "sub/link"}); err != nil {
+		t.Fatalf("copyExtractedFiles failed: %v", err)
+	}
+	if err := copyExtractedFiles(srcDir, dstDir, []string{"../escape"}); err == nil {
+		t.Fatal("expected unsafe archive path error")
+	}
+
+	// Verify system, windows, and default fallback paths
+	inst, binDir, _ := newTestInstaller(t)
+	if !inst.Verify("sys", config.InstalledPackage{InstallType: config.InstallTypeSystem}) {
+		t.Fatal("system package Verify should be true")
+	}
+	if inst.Verify("missing", config.InstalledPackage{InstallType: config.InstallTypeBinary}) {
+		t.Fatal("missing default binary Verify should be false")
+	}
+	_ = os.MkdirAll(binDir, 0755)
+	_ = os.WriteFile(filepath.Join(binDir, "present"), []byte("x"), 0755)
+	if !inst.Verify("present", config.InstalledPackage{InstallType: config.InstallTypeBinary}) {
+		t.Fatal("present default binary Verify should be true")
+	}
+
+	// Uninstall fallback when no metadata provided
+	if err := inst.Uninstall("present", config.InstallTypeBinary, ""); err != nil {
+		t.Fatalf("Uninstall default binary failed: %v", err)
+	}
+	if err := inst.Uninstall("never-existed", config.InstallTypeBinary, ""); !os.IsNotExist(err) {
+		t.Fatalf("expected ErrNotExist, got %v", err)
+	}
+
+	// Windows dispatch via runtimeGOOS override on non-windows
+	origGOOS := runtimeGOOS
+	defer func() { runtimeGOOS = origGOOS }()
+	runtimeGOOS = "windows"
+	if _, err := inst.InstallWithOptions(context.Background(), "app", &github.ReleaseInfo{Owner: "o", Repo: "r", TagName: "v1"}, &github.AssetInfo{Name: "app.msi"}, InstallOptions{InstallType: "msi"}); err == nil {
+		t.Fatal("expected non-windows MSI error")
+	}
+	if _, err := inst.InstallWithOptions(context.Background(), "app", &github.ReleaseInfo{Owner: "o", Repo: "r", TagName: "v1"}, &github.AssetInfo{Name: "setup.exe"}, InstallOptions{InstallType: "installer"}); err == nil {
+		t.Fatal("expected non-windows installer error")
+	}
+	if _, err := inst.InstallWithOptions(context.Background(), "app", &github.ReleaseInfo{Owner: "o", Repo: "r", TagName: "v1"}, &github.AssetInfo{Name: "app.zip"}, InstallOptions{InstallType: "invalid"}); err == nil {
+		t.Fatal("expected unsupported install_type error")
+	}
+	runtimeGOOS = origGOOS
+
+	// resolveExposures error for missing configured binary and fallback regular file
+	store := t.TempDir()
+	_ = os.WriteFile(filepath.Join(store, "singlefile"), []byte("hello"), 0644)
+	if _, err := resolveExposures("pkg", store, []string{"singlefile"}, []string{"missing-bin"}, "linux"); err == nil {
+		t.Fatal("expected error for missing configured binary")
+	}
+	exps, err := resolveExposures("pkg", store, []string{"singlefile"}, nil, "linux")
+	if err != nil || len(exps) != 1 || exps[0].exposedName != "pkg" {
+		t.Fatalf("expected fallback regular file exposure, got %+v (%v)", exps, err)
+	}
+	if _, err := resolveExposures("pkg", store, nil, nil, "linux"); err == nil {
+		t.Fatal("expected error when no files in package")
+	}
+
+	// Non-root system package install + uninstall fallback manager lookup
+	origExec := execCommandFunc
+	origLookPath := execLookPathFunc
+	origUID := getuidFunc
+	defer func() {
+		execCommandFunc = origExec
+		execLookPathFunc = origLookPath
+		getuidFunc = origUID
+	}()
+	execCommandFunc = func(name string, args ...string) *exec.Cmd {
+		if name == "dpkg-deb" {
+			return exec.Command("false")
+		}
+		return exec.Command("true")
+	}
+	execLookPathFunc = func(file string) (string, error) {
+		if file == "apt" || file == "sudo" {
+			return "/usr/bin/" + file, nil
+		}
+		return "", exec.ErrNotFound
+	}
+	getuidFunc = func() int { return 1000 }
+
+	if name := extractDebPackageName("/tmp/foo_1.2.3_amd64.deb"); name != "foo" {
+		t.Fatalf("extractDebPackageName fallback = %q, want foo", name)
+	}
+	if err := inst.uninstallSystemPackage("foo", "", ""); err != nil {
+		t.Fatalf("uninstallSystemPackage fallback apt failed: %v", err)
+	}
+	execLookPathFunc = func(file string) (string, error) { return "", exec.ErrNotFound }
+	if err := inst.uninstallSystemPackage("foo", "", ""); err == nil {
+		t.Fatal("expected error when no package manager available")
+	}
+
+	// Unsupported system package type (.dmg)
+	if _, err := inst.installSystemPackage(context.Background(), "app", &github.ReleaseInfo{TagName: "v1"}, &github.AssetInfo{Name: "app.dmg"}, "dmg", InstallOptions{}); err == nil {
+		t.Fatal("expected unsupported package type error for dmg")
+	}
+
+	// Shell fallback & default PATH instructions
+	t.Setenv("SHELL", "/bin/sh")
+	if !strings.Contains(inst.AddToPATHInstructions(), "Add") {
+		t.Fatalf("unexpected fallback PATH instruction: %s", inst.AddToPATHInstructions())
+	}
+	t.Setenv("SHELL", "")
+	if detectShell() != "" {
+		t.Fatal("expected empty detectShell when SHELL unset")
+	}
+	t.Run("empty PATH", func(t *testing.T) {
+		t.Setenv("PATH", "")
+		if inst.BinDirInPATH() {
+			t.Fatal("expected BinDirInPATH=false when PATH empty")
+		}
+	})
+
+	// Non-root system package install (sudo path) + rpm yum fallback
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("pkg-bytes"))
+	}))
+	defer srv.Close()
+
+	execCommandFunc = func(name string, args ...string) *exec.Cmd {
+		if name == "rpm" {
+			return exec.Command("false")
+		}
+		return exec.Command("true")
+	}
+	execLookPathFunc = func(file string) (string, error) {
+		if file == "yum" || file == "sudo" {
+			return "/usr/bin/" + file, nil
+		}
+		return "", exec.ErrNotFound
+	}
+	getuidFunc = func() int { return 1000 }
+
+	rpmRes, err := inst.Install("pkg", &github.ReleaseInfo{Owner: "o", Repo: "r", TagName: "v1"}, &github.AssetInfo{
+		Name:        "pkg-1.0.rpm",
+		DownloadURL: srv.URL + "/pkg.rpm",
+	}, "auto")
+	if err != nil || rpmRes.PackageManager != "yum" || rpmRes.SystemPkgName != "pkg" {
+		t.Fatalf("expected yum fallback system install, got %+v (err=%v)", rpmRes, err)
+	}
+
+	// Non-root sudo failure on installSystemPackage
+	execCommandFunc = func(name string, args ...string) *exec.Cmd {
+		if name == "sudo" && len(args) > 0 && args[0] == "-n" {
+			return exec.Command("true")
+		}
+		return exec.Command("false")
+	}
+	if _, err := inst.Install("pkgfail", &github.ReleaseInfo{Owner: "o", Repo: "r", TagName: "v1"}, &github.AssetInfo{
+		Name:        "pkg-1.0.rpm",
+		DownloadURL: srv.URL + "/pkg.rpm",
+	}); err == nil {
+		t.Fatal("expected sudo install failure")
+	}
+
+	// Root failure on installSystemPackage
+	getuidFunc = func() int { return 0 }
+	if _, err := inst.Install("pkgfailroot", &github.ReleaseInfo{Owner: "o", Repo: "r", TagName: "v1"}, &github.AssetInfo{
+		Name:        "pkg-1.0.rpm",
+		DownloadURL: srv.URL + "/pkg.rpm",
+	}); err == nil {
+		t.Fatal("expected root install failure")
+	}
+
+	// Uninstall system package fallback to dnf and yum when apt missing
+	execCommandFunc = func(name string, args ...string) *exec.Cmd { return exec.Command("true") }
+	execLookPathFunc = func(file string) (string, error) {
+		if file == "dnf" {
+			return "/usr/bin/dnf", nil
+		}
+		return "", exec.ErrNotFound
+	}
+	if err := inst.uninstallSystemPackage("foo", "foo-pkg", ""); err != nil {
+		t.Fatalf("uninstallSystemPackage dnf fallback failed: %v", err)
+	}
+	execLookPathFunc = func(file string) (string, error) {
+		if file == "yum" {
+			return "/usr/bin/yum", nil
+		}
+		return "", exec.ErrNotFound
+	}
+	if err := inst.uninstallSystemPackage("foo", "foo-pkg", ""); err != nil {
+		t.Fatalf("uninstallSystemPackage yum fallback failed: %v", err)
+	}
+
+	// Download failure paths for portable, AppImage, and system package
+	badAsset := &github.AssetInfo{Name: "bad.tar.gz", DownloadURL: "http://127.0.0.1:1/fail"}
+	inst.Fetcher.Retries = 0
+	if _, err := inst.Install("bad", &github.ReleaseInfo{Owner: "o", Repo: "r", TagName: "v1"}, badAsset); err == nil {
+		t.Fatal("expected download failure for portable")
+	}
+	if _, err := inst.Install("badapp", &github.ReleaseInfo{Owner: "o", Repo: "r", TagName: "v1"}, &github.AssetInfo{Name: "bad.AppImage", DownloadURL: "http://127.0.0.1:1/fail"}); err == nil {
+		t.Fatal("expected download failure for AppImage")
+	}
+	if _, err := inst.Install("baddeb", &github.ReleaseInfo{Owner: "o", Repo: "r", TagName: "v1"}, &github.AssetInfo{Name: "bad.deb", DownloadURL: "http://127.0.0.1:1/fail"}); err == nil {
+		t.Fatal("expected download failure for deb")
+	}
+
+	// Regular-file BackupFile + RestoreFile + RemoveBackup + BinaryPath
+	winDir := t.TempDir()
+	regFile := filepath.Join(winDir, "tool")
+	_ = os.WriteFile(regFile, []byte("v1"), 0755)
+	regBak, err := BackupFile(regFile)
+	if err != nil {
+		t.Fatalf("BackupFile regular failed: %v", err)
+	}
+	_ = os.WriteFile(regFile, []byte("v2"), 0755)
+	if err := RestoreFile(regBak, regFile); err != nil {
+		t.Fatalf("RestoreFile regular failed: %v", err)
+	}
+	if data, _ := os.ReadFile(regFile); string(data) != "v1" {
+		t.Fatalf("expected restored v1, got %q", string(data))
+	}
+	_ = RemoveBackup(regBak)
+	_ = RemoveBackup(filepath.Join(winDir, "nonexistent.bak"))
+	if BinaryPath(winDir, "sys", config.InstallTypeSystem) != "" {
+		t.Fatal("expected empty BinaryPath for system pkg")
+	}
+	if BinaryPath(winDir, "tool", config.InstallTypeBinary) != regFile {
+		t.Fatal("unexpected BinaryPath for binary pkg")
+	}
+
+	// Windows portable exposeBinary + CleanupOldVersion no-op + missing file errors
+	winSrc := filepath.Join(winDir, "tool.exe")
+	winDst := filepath.Join(winDir, "bin", "tool.exe")
+	_ = os.WriteFile(winSrc, []byte("exe"), 0755)
+	if lt, err := exposeBinary(winSrc, winDst, "windows"); err != nil || lt == "" {
+		t.Fatalf("exposeBinary windows failed: %q %v", lt, err)
+	}
+	inst.CleanupOldVersion("", "/some/new")
+	inst.CleanupOldVersion("/same", "/same")
+	if _, err := BackupFile(filepath.Join(winDir, "missing")); err == nil {
+		t.Fatal("expected BackupFile error for missing file")
+	}
+	if err := RestoreFile(filepath.Join(winDir, "missing"), winDst); err == nil {
+		t.Fatal("expected RestoreFile error for missing backup")
+	}
+	if err := copyFile(filepath.Join(winDir, "missing"), winDst); err == nil {
+		t.Fatal("expected copyFile error for missing src")
+	}
+	if err := atomicCopyFile(filepath.Join(winDir, "missing"), winDst, 0755); err == nil {
+		t.Fatal("expected atomicCopyFile error for missing src")
+	}
+	if firstWindowsExecutable([]string{"readme.txt"}) != "" {
+		t.Fatal("expected empty firstWindowsExecutable")
+	}
+	t.Setenv("LOCALAPPDATA", "")
+	if got := WindowsInstallRoot("tool", "v1"); !strings.Contains(got, "AppData") {
+		t.Fatalf("expected AppData fallback in WindowsInstallRoot, got %q", got)
+	}
+
+	// Error when BinDir is a regular file (cannot create dir)
+	fileAsDir := filepath.Join(winDir, "not-a-dir")
+	_ = os.WriteFile(fileAsDir, []byte("x"), 0644)
+	badInst := NewInstaller(fileAsDir)
+	if _, err := badInst.Install("t", &github.ReleaseInfo{Owner: "o", Repo: "r", TagName: "v1"}, &github.AssetInfo{Name: "t.tar.gz"}); err == nil {
+		t.Fatal("expected error when BinDir is a file")
+	}
+	if _, err := CreateVersionedSymlink(winDir, "t", "v1", filepath.Join(winDir, "missing")); err == nil {
+		t.Fatal("expected CreateVersionedSymlink error for missing binary")
+	}
+	if _, err := exposeWindowsExecutable(filepath.Join(winDir, "missing"), winDst); err == nil {
+		t.Fatal("expected exposeWindowsExecutable error for missing target")
+	}
+	if err := copyExtractedFiles(winDir, filepath.Join(winDir, "out"), []string{"missing-file"}); err == nil {
+		t.Fatal("expected copyExtractedFiles error for missing file")
+	}
 }

@@ -84,7 +84,11 @@ func resetCommandFlags(cmd *cobra.Command) {
 }
 
 func resetFlag(f *pflag.Flag) {
-	_ = f.Value.Set(f.DefValue)
+	if sv, ok := f.Value.(pflag.SliceValue); ok {
+		_ = sv.Replace(nil)
+	} else {
+		_ = f.Value.Set(f.DefValue)
+	}
 	f.Changed = false
 }
 

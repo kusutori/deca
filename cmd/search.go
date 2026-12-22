@@ -3,12 +3,11 @@ package cmd
 import (
 	"fmt"
 
-	"github.com/kusutori/deca/internal/github"
 	"github.com/kusutori/deca/internal/ui"
 	"github.com/spf13/cobra"
 )
 
-// SearchCmd searches for packages
+// SearchCmd searches for packages on GitHub.
 var SearchCmd = &cobra.Command{
 	Use:   "search <query>",
 	Short: "Search for packages on GitHub",
@@ -21,8 +20,7 @@ that can be installed via deca.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		query := args[0]
 
-		ghClient := github.NewClient()
-		// Search for repos with releases, prefer CLI tools but include all
+		ghClient := newGitHubClientFunc(nil)
 		results, err := ghClient.SearchRepositories(getContext(), query+" has:releases sort:stars")
 		if err != nil {
 			return fmt.Errorf("search failed: %w", err)
@@ -37,15 +35,10 @@ that can be installed via deca.`,
 		fmt.Println()
 
 		for _, r := range results {
-			// Repository name with color
 			ui.SearchRepo.Printf("  %s\n", r.FullName)
-
-			// Description with color
 			if r.Desc != "" {
 				ui.SearchDesc.Printf("    %s\n", truncate(r.Desc, 60))
 			}
-
-			// Stars and updated date with color
 			ui.SearchMeta.Printf("    ")
 			ui.SearchStars.Printf("★ %d", r.Stars)
 			ui.SearchMeta.Printf(" | ")
@@ -54,7 +47,6 @@ that can be installed via deca.`,
 			fmt.Println()
 		}
 
-		// Print add command hint
 		ui.Info.Printf("  Add with: deca add <owner/repo>\n")
 		fmt.Println()
 

@@ -5,25 +5,26 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 
 	"github.com/kusutori/deca/internal/config"
+	"github.com/kusutori/deca/internal/install"
+	"github.com/kusutori/deca/internal/paths"
 	"github.com/kusutori/deca/internal/ui"
 	"github.com/spf13/cobra"
 )
 
 var (
-	execPath    string
-	icon        string
-	comment     string
-	terminal    bool
-	categories  string
-	mimeTypes   string
-	name        string
-	remove      bool
+	execPath   string
+	icon       string
+	comment    string
+	terminal   bool
+	categories string
+	mimeTypes  string
+	name       string
+	remove     bool
 )
 
-// DesktopCmd manages .desktop entry files for GUI applications
+// DesktopCmd manages .desktop entry files for GUI applications.
 var DesktopCmd = &cobra.Command{
 	Use:   "desktop <name>",
 	Short: "Generate or remove a .desktop entry file for a GUI application",
@@ -34,13 +35,9 @@ launching GUI applications from the desktop environment.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		pkgName := args[0]
-
-		// Handle remove mode
 		if remove {
 			return removeDesktopEntry(pkgName)
 		}
-
-		// Generate mode
 		return generateDesktopEntry(pkgName)
 	},
 }
@@ -66,20 +63,52 @@ func removeDesktopEntry(pkgName string) error {
 	return nil
 }
 
+// syncDesktopEntry is the Engine.DesktopSync callback used during apply/update/add.
+func syncDesktopEntry(pkgName string, pkg config.Package, res *install.InstallResult) (string, error) {
+	if pkg.Desktop == nil || res == nil {
+		return "", nil
+	}
+	if res.InstallType != config.InstallTypeAppImage && res.BinaryPath == "" {
+		return "", nil
+	}
+
+	execTarget := res.BinaryPath
+	if execTarget == "" {
+		execTarget = res.ExposedPath
+	}
+	execTarget = paths.Expand(execTarget)
+	if execTarget == "" {
+		return "", nil
+	}
+
+	displayName := pkg.Desktop.Name
+	if displayName == "" {
+		displayName = pkgName
+	}
+	cats := pkg.Desktop.Categories
+	if cats == "" {
+		cats = "Utilities"
+	}
+
+	content := generateDesktopFile(displayName, execTarget, pkg.Desktop.Comment, pkg.Desktop.Icon, pkg.Desktop.Terminal, cats, pkg.Desktop.MimeTypes)
+	outputPath := config.DesktopEntryPath(pkgName)
+	if err := paths.AtomicWriteFile(outputPath, []byte(content), 0644); err != nil {
+		return "", fmt.Errorf("failed to write .desktop file: %w", err)
+	}
+	return outputPath, nil
+}
+
 func generateDesktopEntry(pkgName string) error {
-	// Load config
 	cfg, err := loadConfig()
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
 
-	// Check if package exists
 	pkg, exists := cfg.Packages[pkgName]
 	if !exists {
 		return fmt.Errorf("package %q not found in config", pkgName)
 	}
 
-	// Determine executable path
 	binDir := cfg.BinDir
 	if binDir == "" {
 		binDir = config.DefaultBinDir()
@@ -92,14 +121,10 @@ func generateDesktopEntry(pkgName string) error {
 			exec += ".exe"
 		}
 	}
+	exec = paths.Expand(exec)
 
-	// Expand $HOME and environment variables in exec path
-	exec = expandPath(exec)
-
-	// Get desktop config from package or flags
 	desktopCfg := pkg.Desktop
 
-	// Apply flag overrides
 	displayName := name
 	if displayName == "" {
 		if desktopCfg != nil && desktopCfg.Name != "" {
@@ -137,10 +162,7 @@ func generateDesktopEntry(pkgName string) error {
 		desktopMimeTypes = desktopCfg.MimeTypes
 	}
 
-	// Generate .desktop content
 	content := generateDesktopFile(displayName, exec, desktopComment, desktopIcon, desktopTerminal, desktopCategories, desktopMimeTypes)
-
-	// Determine output path
 	outputPath := config.DesktopEntryPath(pkgName)
 
 	if dryRun {
@@ -150,14 +172,7 @@ func generateDesktopEntry(pkgName string) error {
 		return nil
 	}
 
-	// Create directory if needed
-	dir := filepath.Dir(outputPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("failed to create directory %s: %w", dir, err)
-	}
-
-	// Write file
-	if err := os.WriteFile(outputPath, []byte(content), 0644); err != nil {
+	if err := paths.AtomicWriteFile(outputPath, []byte(content), 0644); err != nil {
 		return fmt.Errorf("failed to write .desktop file: %w", err)
 	}
 
@@ -178,20 +193,10 @@ func init() {
 	RootCmd.AddCommand(DesktopCmd)
 }
 
-// expandPath expands $HOME and ~ in a path, and removes quotes
 func expandPath(path string) string {
-	// Remove leading/trailing single and double quotes
-	path = strings.Trim(path, `'"`)
-
-	home, _ := os.UserHomeDir()
-	if home != "" {
-		path = strings.ReplaceAll(path, "$HOME", home)
-		path = strings.ReplaceAll(path, "~", home)
-	}
-	return path
+	return paths.Expand(path)
 }
 
-// generateDesktopFile creates a .desktop entry file content
 func generateDesktopFile(appName, execPath, comment, icon string, terminal bool, categories, mimeTypes string) string {
 	content := "[Desktop Entry]\n"
 	content += "Type=Application\n"

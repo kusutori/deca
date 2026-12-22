@@ -27,7 +27,7 @@ func buildSchema() *JSONSchema {
 	return &JSONSchema{
 		Schema:      "http://json-schema.org/draft-07/schema#",
 		Title:       "Deca Configuration",
-		Description: "Configuration file for the Deca GitHub Release package manager.",
+		Description: "Declarative configuration file for the Deca GitHub Release package manager.",
 		Type:        "object",
 		Properties: map[string]*JSONSchema{
 			"$schema": {
@@ -36,21 +36,25 @@ func buildSchema() *JSONSchema {
 			},
 			"bin_dir": {
 				Type:        "string",
-				Description: "Directory where binaries are installed. Defaults to ~/.local/bin on Linux/macOS.",
+				Description: "Directory where package binaries are exposed. Defaults to ~/.local/bin on Unix or %LOCALAPPDATA%\\deca\\bin on Windows.",
 			},
 			"os": {
 				Type:        "string",
-				Description: "Target operating system. Defaults to the current OS.",
-				Enum:        []string{"linux", "darwin", "windows"},
+				Description: "Default target operating system. Defaults to the current OS.",
+				Enum:        []string{"linux", "darwin", "windows", "freebsd"},
 			},
 			"arch": {
 				Type:        "string",
-				Description: "Target CPU architecture. Defaults to the current arch.",
+				Description: "Default target CPU architecture. Defaults to the current arch.",
 				Enum:        []string{"amd64", "arm64", "386", "arm"},
+			},
+			"download_proxy": {
+				Type:        "string",
+				Description: "Optional URL prefix or template (with {url}) for proxying GitHub Release asset downloads.",
 			},
 			"packages": {
 				Type:        "object",
-				Description: "Map of package names to their configuration. Each value is either a 'owner/repo' string or a full package table.",
+				Description: "Map of package names to their configuration. Each value is either an 'owner/repo' string or a full package table.",
 				AdditionalProperties: &JSONSchema{
 					OneOf: []*JSONSchema{
 						{
@@ -88,31 +92,36 @@ func buildPackageSchema() *JSONSchema {
 			},
 			"asset": {
 				Type:        "string",
-				Description: "Glob pattern to match the release asset filename (e.g. '*.tar.gz', '*linux_amd64*').",
+				Description: "Anchored glob pattern to match the release asset filename (e.g. '*.tar.gz', '*linux_amd64*').",
 			},
 			"version": {
 				Type:        "string",
-				Description: "Pin a specific release tag (e.g. 'v1.2.3'). Omit to always use the latest release.",
+				Description: "Pin a specific release tag (e.g. 'v1.2.3'). Omit to always track the latest release.",
 			},
 			"os": {
 				Type:        "string",
-				Description: "Override OS for this package.",
-				Enum:        []string{"linux", "darwin", "windows"},
+				Description: "OS constraint or boolean expression (e.g. 'linux', 'linux || darwin', '!windows').",
 			},
 			"arch": {
 				Type:        "string",
-				Description: "Override architecture for this package.",
-				Enum:        []string{"amd64", "arm64", "386", "arm"},
+				Description: "Architecture constraint or boolean expression (e.g. 'amd64', 'amd64 || arm64').",
 			},
 			"install_type": {
 				Type:        "string",
-				Description: "Install strategy. On Windows, use 'portable' for direct executables, 'msi' for Windows Installer packages, or 'installer' for interactive GUI installers. Defaults to 'auto'.",
+				Description: "Install strategy. On Windows, use 'portable', 'msi', or 'installer'. Defaults to 'auto'.",
 				Enum:        []string{"auto", "portable", "msi", "installer"},
 				Default:     "auto",
 			},
+			"bins": {
+				Type:        "array",
+				Description: "Optional list of binaries to expose from the package archive (e.g. ['rg'] or ['bin/nvim:nvim']).",
+				Items: &JSONSchema{
+					Type: "string",
+				},
+			},
 			"versioned": {
 				Type:        "boolean",
-				Description: "Keep versioned binaries on disk and create a symlink to the active version.",
+				Description: "Keep previous version directories in the store and expose a '<name>-<version>' alias.",
 				Default:     false,
 			},
 			"prerelease": {
@@ -172,7 +181,12 @@ func buildSettingsSchema() *JSONSchema {
 			},
 			"check_interval": {
 				Type:        "string",
-				Description: "How often to check for updates (e.g. '24h', '7d'). Only used when auto_update is true.",
+				Description: "How often to check for updates (e.g. '24h', '7d').",
+			},
+			"concurrency": {
+				Type:        "integer",
+				Description: "Maximum concurrent API/download workers (default: 4).",
+				Default:     4,
 			},
 		},
 	}

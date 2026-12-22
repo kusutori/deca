@@ -40,8 +40,8 @@ echo "Threshold: ${threshold}%"
 awk -v total="$total" -v min="$threshold" 'BEGIN { if (total+0 < min+0) { printf("Coverage %.2f%% is below %.2f%%\n", total, min); exit 1 } }'
 
 # Per-package stricter thresholds.
-config_cov=$(go test ./internal/config -cover | awk '/^coverage:/ {print $2}' | tr -d '%')
-install_cov=$(go test ./internal/install -cover | awk '/^coverage:/ {print $2}' | tr -d '%')
+config_cov=$(go test ./internal/config -cover | sed -n 's/.*coverage: \([0-9.]*\)%.*/\1/p' | tail -n 1)
+install_cov=$(go test ./internal/install -cover | sed -n 's/.*coverage: \([0-9.]*\)%.*/\1/p' | tail -n 1)
 
 echo "internal/config coverage: ${config_cov}% (threshold: 85%)"
 echo "internal/install coverage: ${install_cov}% (threshold: 85%)"

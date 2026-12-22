@@ -26,7 +26,7 @@ func TestInteractiveSelectAssetNonInteractive(t *testing.T) {
 	http.DefaultTransport = &rewriteTransport{base: originalTransport, apiURL: serverURL}
 	t.Cleanup(func() { http.DefaultTransport = originalTransport })
 
-	asset, err := interactiveSelectAsset("owner", "tool", false)
+	asset, err := interactiveSelectAsset(newGitHubClientFunc(nil), "owner", "tool", false)
 	if err != nil {
 		t.Fatalf("interactiveSelectAsset: %v", err)
 	}
@@ -49,7 +49,7 @@ func TestInteractiveSelectAssetWithoutAssets(t *testing.T) {
 	http.DefaultTransport = &rewriteTransport{base: originalTransport, apiURL: serverURL}
 	t.Cleanup(func() { http.DefaultTransport = originalTransport })
 
-	asset, err := interactiveSelectAsset("owner", "tool", false)
+	asset, err := interactiveSelectAsset(newGitHubClientFunc(nil), "owner", "tool", false)
 	if err != nil {
 		t.Fatalf("interactiveSelectAsset: %v", err)
 	}
@@ -90,7 +90,7 @@ func TestInteractiveSelectAssetTerminalSelection(t *testing.T) {
 		_ = reader.Close()
 	})
 
-	asset, err := interactiveSelectAsset("owner", "tool", false)
+	asset, err := interactiveSelectAsset(newGitHubClientFunc(nil), "owner", "tool", false)
 	if err != nil {
 		t.Fatalf("interactiveSelectAsset: %v", err)
 	}

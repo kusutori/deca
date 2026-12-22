@@ -1,55 +1,69 @@
 package cmd
 
 import (
-	"context"
 	"fmt"
-	"runtime"
 	"strings"
 
 	"github.com/kusutori/deca/internal/config"
+	"github.com/kusutori/deca/internal/engine"
 	"github.com/kusutori/deca/internal/github"
-	"github.com/kusutori/deca/internal/install"
 	"github.com/kusutori/deca/internal/ui"
 	"github.com/spf13/cobra"
 )
 
-// AddCmd adds a package
+// AddCmd adds one or more packages to deca.toml and installs them.
 var AddCmd = &cobra.Command{
 	Use:   "add <owner/repo> ... [--name <name>]",
 	Short: "Add a package to the configuration",
 	Long: `Add a package to the configuration and install it.
 
-This command adds a new package to the configuration file and
-optionally installs it immediately.
-
-Multiple packages can be added at once by specifying multiple owner/repo arguments.
-When adding multiple packages, --name flag is ignored and repo name is used.
+By default, os and arch are NOT hardcoded into deca.toml so your configuration
+stays portable across Linux, macOS, and Windows. Pass --os or --arch explicitly
+to constrain a package to a specific platform or expression.
 
 Use --interactive to see all available assets and select one.
-Use --asset to specify which asset to download.`,
+Use --asset to specify an anchored glob pattern for the asset filename.`,
 	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		name, _ := cmd.Flags().GetString("name")
-		asset, _ := cmd.Flags().GetString("asset")
+		nameFlag, _ := cmd.Flags().GetString("name")
+		assetFlag, _ := cmd.Flags().GetString("asset")
+		versionFlag, _ := cmd.Flags().GetString("version")
 		interactive, _ := cmd.Flags().GetBool("interactive")
 		osFlag, _ := cmd.Flags().GetString("os")
-		arch, _ := cmd.Flags().GetString("arch")
+		archFlag, _ := cmd.Flags().GetString("arch")
 		installType, _ := cmd.Flags().GetString("install-type")
+		binsFlag, _ := cmd.Flags().GetStringSlice("bins")
 		noInstall, _ := cmd.Flags().GetBool("no-install")
 		prereleaseFlag, _ := cmd.Flags().GetBool("prerelease")
 
-		// Load config
+		// Only persist os/arch constraints when explicitly provided by the user.
+		explicitOS := ""
+		if cmd.Flags().Changed("os") {
+			explicitOS = strings.TrimSpace(osFlag)
+		}
+		explicitArch := ""
+		if cmd.Flags().Changed("arch") {
+			explicitArch = strings.TrimSpace(archFlag)
+		}
+		explicitInstallType := ""
+		if cmd.Flags().Changed("install-type") && strings.TrimSpace(installType) != "" && installType != "auto" {
+			explicitInstallType = strings.TrimSpace(installType)
+		}
+		var explicitBins []string
+		if cmd.Flags().Changed("bins") {
+			explicitBins = binsFlag
+		}
+
 		cfg, err := loadConfig()
 		if err != nil {
 			return fmt.Errorf("failed to load config: %w", err)
 		}
-
 		if cfg.Packages == nil {
 			cfg.Packages = make(map[string]config.Package)
 		}
 
-		ghClient := github.NewClient()
-		installer := install.NewInstaller(cfg.BinDir)
+		ghClient := newGitHubClientFunc(cfg)
+		addedNames := make([]string, 0, len(args))
 
 		for _, repo := range args {
 			owner, repoName, err := github.ParseRepo(repo)
@@ -57,14 +71,14 @@ Use --asset to specify which asset to download.`,
 				return fmt.Errorf("invalid repo format %q: %w", repo, err)
 			}
 
-			pkgName := name
+			pkgName := nameFlag
 			if len(args) > 1 || pkgName == "" {
 				pkgName = repoName
 			}
 
-			pkgAsset := asset
+			pkgAsset := assetFlag
 			if interactive {
-				selectedAsset, err := interactiveSelectAsset(owner, repoName, prereleaseFlag)
+				selectedAsset, err := interactiveSelectAsset(ghClient, owner, repoName, prereleaseFlag)
 				if err != nil {
 					return fmt.Errorf("interactive selection failed for %s: %w", repo, err)
 				}
@@ -73,17 +87,26 @@ Use --asset to specify which asset to download.`,
 				}
 			}
 
-			cfg.Packages[pkgName] = config.Package{
+			pkg := config.Package{
 				Repo:        repo,
 				Asset:       pkgAsset,
-				OS:          osFlag,
-				Arch:        arch,
-				InstallType: installType,
+				Version:     strings.TrimSpace(versionFlag),
+				OS:          explicitOS,
+				Arch:        explicitArch,
+				InstallType: explicitInstallType,
+				Bins:        explicitBins,
 				Prerelease:  prereleaseFlag,
 			}
 
-			configPath := getConfigPath()
-			if err := config.Save(cfg, configPath); err != nil {
+			cfg.Packages[pkgName] = pkg
+			addedNames = append(addedNames, pkgName)
+
+			if dryRun {
+				ui.Info.Printf("[dry-run] Would add %s -> %s\n", pkgName, repo)
+				continue
+			}
+
+			if err := config.Save(cfg, getConfigPath()); err != nil {
 				return fmt.Errorf("failed to save config: %w", err)
 			}
 
@@ -91,43 +114,72 @@ Use --asset to specify which asset to download.`,
 			if pkgAsset != "" {
 				ui.SearchMeta.Printf("  Asset: %s\n", pkgAsset)
 			}
-
-			if !noInstall {
-				pkg := cfg.Packages[pkgName]
-				if err := doInstall(cmd.Context(), ghClient, installer, pkgName, &pkg, prereleaseFlag); err != nil {
-					return err
-				}
-			}
 		}
 
+		if noInstall || len(addedNames) == 0 {
+			return nil
+		}
+
+		statePath := config.DefaultStatePath()
+		state, err := config.LoadState(statePath)
+		if err != nil {
+			return fmt.Errorf("failed to load state: %w", err)
+		}
+
+		eng := newEngine(cfg, state, statePath)
+		ctx := cmd.Context()
+		if ctx == nil {
+			ctx = getContext()
+		}
+
+		plan, err := eng.Plan(ctx, engine.PlanOptions{
+			Only:            addedNames,
+			Prune:           false,
+			ForcePrerelease: prereleaseFlag,
+		})
+		if err != nil {
+			return err
+		}
+
+		report, err := eng.Execute(ctx, plan, engine.ExecOptions{
+			DryRun:   dryRun,
+			OnStatus: printStatus,
+		})
+		if err != nil {
+			return err
+		}
+
+		printExecReport(report)
+		if len(report.Failed) > 0 {
+			return report.Failed[0].Err
+		}
 		return nil
 	},
 }
 
 func init() {
 	AddCmd.Flags().StringP("name", "n", "", "Package name (defaults to repo name)")
-	AddCmd.Flags().String("asset", "", "Asset pattern to match (e.g., '*.deb', '*linux*')")
+	AddCmd.Flags().String("asset", "", "Anchored glob pattern to match asset filename (e.g. '*.deb', '*linux*')")
+	AddCmd.Flags().String("version", "", "Pin a specific release tag (e.g. 'v1.2.3')")
 	AddCmd.Flags().BoolP("interactive", "i", false, "Interactive asset selection")
-	AddCmd.Flags().String("os", runtime.GOOS, "Target OS")
-	AddCmd.Flags().String("arch", runtime.GOARCH, "Target architecture")
+	AddCmd.Flags().String("os", "", "Optional OS constraint or expression (default: portable across all OS)")
+	AddCmd.Flags().String("arch", "", "Optional architecture constraint or expression (default: portable across all arch)")
 	AddCmd.Flags().String("install-type", "auto", "Install strategy: auto, portable, msi, or installer")
-	AddCmd.Flags().Bool("no-install", false, "Don't install immediately")
+	AddCmd.Flags().StringSlice("bins", nil, "Explicit binaries to expose (e.g. --bins rg or --bins bin/nvim:nvim)")
+	AddCmd.Flags().Bool("no-install", false, "Add to config without installing immediately")
 	AddCmd.Flags().Bool("prerelease", false, "Include pre-release versions when selecting the latest release")
 	RootCmd.AddCommand(AddCmd)
 }
 
-// interactiveSelectAsset shows all assets and lets user select one
-func interactiveSelectAsset(owner, repoName string, includePrerelease bool) (*github.AssetInfo, error) {
-	ghClient := github.NewClient()
-	ctx := getContext()
-
-	// Get latest release
-	release, err := ghClient.GetLatestReleaseWithOptions(ctx, owner, repoName, includePrerelease)
+func interactiveSelectAsset(ghClient *github.Client, owner, repoName string, includePrerelease bool) (*github.AssetInfo, error) {
+	if ghClient == nil {
+		ghClient = github.NewClient()
+	}
+	release, err := ghClient.GetLatestReleaseWithOptions(getContext(), owner, repoName, includePrerelease)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get release: %w", err)
 	}
 
-	// Check if we should use interactive selection
 	if !ui.IsTerminal() {
 		ui.Info.Println("Non-interactive mode, using first asset")
 		if len(release.Assets) > 0 {
@@ -136,70 +188,10 @@ func interactiveSelectAsset(owner, repoName string, includePrerelease bool) (*gi
 		return nil, nil
 	}
 
-	// Use interactive selector (which prints the table)
 	fullName := owner + "/" + repoName
 	selected := ui.InteractiveSelectAssets(release.Assets, fullName)
-
 	if selected != nil && selected.Name != "" {
 		ui.Success.Printf("Selected: %s\n", selected.Name)
 	}
-
 	return selected, nil
-}
-
-func doInstall(ctx context.Context, ghClient *github.Client, installer *install.Installer, name string, pkg *config.Package, forcePrerelease bool) error {
-	ok, targetOS, targetArch, err := config.PackageMatches(pkg, runtime.GOOS, runtime.GOARCH)
-	if err != nil {
-		return fmt.Errorf("%s: invalid condition: %w", name, err)
-	}
-	if !ok {
-		ui.Warning.Printf("%s skipped: os/arch condition not met\n", name)
-		return nil
-	}
-
-	owner, repo, err := github.ParseRepo(pkg.Repo)
-	if err != nil {
-		return fmt.Errorf("%s: invalid repo: %w", name, err)
-	}
-
-	// Get latest release
-	release, err := ghClient.GetLatestReleaseWithOptions(ctx, owner, repo, pkg.Prerelease || forcePrerelease)
-	if err != nil {
-		return fmt.Errorf("%s: failed to fetch release: %w", name, err)
-	}
-
-	// Find matching asset
-	asset, err := github.FindMatchingAsset(release, pkg.Asset, targetOS, targetArch)
-	if err != nil {
-		return fmt.Errorf("%s: no matching asset: %w", name, err)
-	}
-
-	// Install
-	result, err := installer.Install(name, release, asset, pkg.InstallType)
-	if err != nil {
-		return fmt.Errorf("%s: failed to install: %w", name, err)
-	}
-
-	// Update state
-	statePath := config.DefaultStatePath()
-	state, err := config.LoadState(statePath)
-	if err == nil {
-		state.SetPackage(name, installedPackageFromResult(name, pkg, installer, release, result))
-		state.SaveState(statePath)
-	}
-
-	// Auto-create desktop entry for AppImage if desktop config is present
-	if result.InstallType == config.InstallTypeAppImage && pkg.Desktop != nil {
-		if desktopErr := generateDesktopEntry(name); desktopErr != nil {
-			ui.Warning.Printf("Warning: failed to create desktop entry: %v\n", desktopErr)
-		}
-	}
-
-	// Print success message
-	if result.BinaryPath != "" {
-		ui.Success.Printf("Installed %s v%s to %s\n", name, strings.TrimPrefix(release.TagName, "v"), result.BinaryPath)
-	} else {
-		ui.Success.Printf("Installed %s v%s (system package)\n", name, strings.TrimPrefix(release.TagName, "v"))
-	}
-	return nil
 }

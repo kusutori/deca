@@ -6,7 +6,6 @@ require (
 	github.com/carapace-sh/carapace v1.11.1
 	github.com/fatih/color v1.18.0
 	github.com/go-python/gopy v0.4.10
-	github.com/google/go-github/v60 v60.0.0
 	github.com/mattn/go-isatty v0.0.20
 	github.com/pelletier/go-toml/v2 v2.2.0
 	github.com/schollz/progressbar/v3 v3.19.0
@@ -22,7 +21,6 @@ require (
 	github.com/carapace-sh/carapace-shlex v1.1.1 // indirect
 	github.com/gonuts/commander v0.1.0 // indirect
 	github.com/gonuts/flag v0.1.0 // indirect
-	github.com/google/go-querystring v1.1.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/mattn/go-colorable v0.1.13 // indirect
 	github.com/mitchellh/colorstring v0.0.0-20190213212951-d06e56a500db // indirect

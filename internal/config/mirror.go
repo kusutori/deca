@@ -6,22 +6,55 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/kusutori/deca/internal/paths"
 	"github.com/pelletier/go-toml/v2"
 )
 
-// Mirror represents a GitHub mirror source
+// Mirror represents a GitHub mirror or download proxy source.
 type Mirror struct {
 	Name string `toml:"name"`
 	URL  string `toml:"url"`
-	// APIURL is the GitHub API URL (e.g., https://api.github.com)
-	// For most mirrors, this is the same as URL with /api/v3
+	// APIURL is the GitHub-compatible API base URL (e.g., https://api.github.com).
 	APIURL string `toml:"api_url"`
-	// DownloadURL is the asset download URL pattern
-	// {owner}, {repo}, {asset} will be replaced
+	// DownloadURL is the asset download URL pattern.
+	// Supported placeholders: {url}, {owner}, {repo}, {tag}, {asset}.
 	DownloadURL string `toml:"download_url"`
 }
 
-// DefaultMirrors returns the list of default mirrors
+// TransformURL rewrites an original GitHub download URL using this mirror's DownloadURL template.
+func (m *Mirror) TransformURL(originalURL, owner, repo, tag string) string {
+	if m == nil || m.Name == "GitHub (Official)" || m.DownloadURL == "" {
+		return originalURL
+	}
+
+	assetName := originalURL
+	if idx := strings.LastIndex(originalURL, "/"); idx >= 0 {
+		assetName = originalURL[idx+1:]
+	}
+
+	u := m.DownloadURL
+	u = strings.ReplaceAll(u, "{url}", originalURL)
+	u = strings.ReplaceAll(u, "{owner}", owner)
+	u = strings.ReplaceAll(u, "{repo}", repo)
+	u = strings.ReplaceAll(u, "{tag}", tag)
+	u = strings.ReplaceAll(u, "{asset}", assetName)
+	return u
+}
+
+// ApplyDownloadProxy prefixes a GitHub download URL with a generic proxy base URL
+// (for example "https://ghfast.top" -> "https://ghfast.top/https://github.com/...").
+func ApplyDownloadProxy(proxy, originalURL string) string {
+	proxy = strings.TrimSpace(proxy)
+	if proxy == "" || originalURL == "" {
+		return originalURL
+	}
+	if strings.Contains(proxy, "{url}") {
+		return strings.ReplaceAll(proxy, "{url}", originalURL)
+	}
+	return strings.TrimRight(proxy, "/") + "/" + originalURL
+}
+
+// DefaultMirrors returns the built-in mirror list (keeping only official + generic proxy examples).
 func DefaultMirrors() []Mirror {
 	return []Mirror{
 		{
@@ -36,28 +69,10 @@ func DefaultMirrors() []Mirror {
 			APIURL:      "https://api.github.com",
 			DownloadURL: "https://ghfast.top/https://github.com/{owner}/{repo}/releases/download/{tag}/{asset}",
 		},
-		{
-			Name:        "GitHub Proxy (China)",
-			URL:         "https://github.moeyy.xyz",
-			APIURL:      "https://github.moeyy.xyz",
-			DownloadURL: "https://github.moeyy.xyz/{owner}/{repo}/releases/download/{tag}/{asset}",
-		},
-		{
-			Name:        "Jihulab (China)",
-			URL:         "https://jihulab.com",
-			APIURL:      "https://jihulab.com/api/v4",
-			DownloadURL: "https://jihulab.com/{owner}/{repo}/-/releases/{tag}/downloads/{asset}",
-		},
-		{
-			Name:        "FastGit (China)",
-			URL:         "https://fastgit.org",
-			APIURL:      "https://api.fastgit.org",
-			DownloadURL: "https://download.fastgit.org/{owner}/{repo}/releases/download/{tag}/{asset}",
-		},
 	}
 }
 
-// GetMirrorByName returns a mirror by name
+// GetMirrorByName returns a mirror by name.
 func GetMirrorByName(name string, mirrors []Mirror) *Mirror {
 	for i := range mirrors {
 		if mirrors[i].Name == name {
@@ -67,43 +82,38 @@ func GetMirrorByName(name string, mirrors []Mirror) *Mirror {
 	return nil
 }
 
-// MirrorConfig represents the mirror configuration
+// MirrorConfig represents the mirror configuration file.
 type MirrorConfig struct {
 	Mirrors     []Mirror `toml:"mirrors"`
 	CurrentName string   `toml:"current"`
 }
 
-// LoadMirrorConfig loads the mirror configuration
+// LoadMirrorConfig loads the mirror configuration from path.
 func LoadMirrorConfig(path string) (*MirrorConfig, error) {
-	// Try to load from file
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			// Return default config if file doesn't exist
 			return DefaultMirrorConfig(), nil
 		}
 		return nil, fmt.Errorf("failed to read mirror config: %w", err)
 	}
 
-	var config MirrorConfig
-	if err := toml.Unmarshal(data, &config); err != nil {
-		// If parsing fails, return default config
+	var cfg MirrorConfig
+	if err := toml.Unmarshal(data, &cfg); err != nil {
 		return DefaultMirrorConfig(), nil
 	}
 
-	// Ensure we have mirrors (merge with defaults if empty)
-	if len(config.Mirrors) == 0 {
-		config.Mirrors = DefaultMirrors()
+	if len(cfg.Mirrors) == 0 {
+		cfg.Mirrors = DefaultMirrors()
 	} else {
-		config.Mirrors = normalizeMirrors(config.Mirrors)
+		cfg.Mirrors = normalizeMirrors(cfg.Mirrors)
 	}
 
-	// Validate current mirror exists
-	if config.CurrentName == "" {
-		config.CurrentName = "GitHub (Official)"
+	if cfg.CurrentName == "" {
+		cfg.CurrentName = "GitHub (Official)"
 	}
 
-	return &config, nil
+	return &cfg, nil
 }
 
 func normalizeMirrors(mirrors []Mirror) []Mirror {
@@ -130,7 +140,7 @@ func applyMirrorDefaults(current, def Mirror) Mirror {
 		current.DownloadURL = def.DownloadURL
 	}
 
-	// Fix known legacy patterns.
+	// Fix known legacy patterns for GitHub Fast.
 	if current.Name == "GitHub Fast (China)" {
 		if strings.Contains(current.DownloadURL, "{url}") || strings.Contains(current.DownloadURL, "ghfast.top/{owner}") {
 			current.DownloadURL = def.DownloadURL
@@ -143,7 +153,7 @@ func applyMirrorDefaults(current, def Mirror) Mirror {
 	return current
 }
 
-// DefaultMirrorConfig returns the default mirror configuration
+// DefaultMirrorConfig returns the default mirror configuration.
 func DefaultMirrorConfig() *MirrorConfig {
 	return &MirrorConfig{
 		Mirrors:     DefaultMirrors(),
@@ -151,7 +161,7 @@ func DefaultMirrorConfig() *MirrorConfig {
 	}
 }
 
-// LoadCurrentMirror loads the current mirror from config file, falling back to defaults.
+// LoadCurrentMirror loads the active mirror from disk, falling back to defaults.
 func LoadCurrentMirror() *Mirror {
 	cfg, err := LoadMirrorConfig(GetMirrorPath())
 	if err != nil {
@@ -164,36 +174,21 @@ func LoadCurrentMirror() *Mirror {
 	return current
 }
 
-// GetCurrentMirror returns the currently selected mirror
+// GetCurrentMirror returns the currently selected mirror.
 func (c *MirrorConfig) GetCurrentMirror() *Mirror {
 	return GetMirrorByName(c.CurrentName, c.Mirrors)
 }
 
-// GetMirrorPath returns the path to the mirror config file
+// GetMirrorPath returns the path to the mirror config file.
 func GetMirrorPath() string {
-	home := os.Getenv("HOME")
-	if home == "" {
-		home = os.Getenv("USERPROFILE")
-	}
-	if home == "" {
-		home, _ = os.UserHomeDir()
-	}
-	return filepath.Join(home, ".config", "deca", "mirrors.toml")
+	return filepath.Join(paths.ConfigDir(), "mirrors.toml")
 }
 
-// SaveMirrorConfig saves the mirror configuration
-func SaveMirrorConfig(path string, config *MirrorConfig) error {
-	// Ensure directory exists
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("failed to create config directory: %w", err)
-	}
-
-	// Marshal to TOML
-	data, err := toml.Marshal(config)
+// SaveMirrorConfig saves the mirror configuration atomically.
+func SaveMirrorConfig(path string, cfg *MirrorConfig) error {
+	data, err := toml.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("failed to marshal mirror config: %w", err)
 	}
-
-	return os.WriteFile(path, data, 0644)
+	return paths.AtomicWriteFile(path, data, 0644)
 }

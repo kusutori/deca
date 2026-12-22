@@ -11,49 +11,35 @@ import (
 	"testing"
 
 	"github.com/kusutori/deca/internal/config"
-	"github.com/kusutori/deca/internal/github"
-	"github.com/kusutori/deca/internal/install"
+	"github.com/kusutori/deca/internal/engine"
 )
 
 func TestPackageFlowsRejectInvalidOrIneligiblePackages(t *testing.T) {
-	ctx := context.Background()
-	client := github.NewClient()
-	installer := install.NewInstaller(t.TempDir())
-	state := &config.State{Packages: map[string]config.InstalledPackage{}}
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "share"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "cache"))
 
-	invalidCondition := &config.Package{Repo: "owner/tool", OS: "("}
-	if _, err := installPackage(ctx, client, installer, "tool", invalidCondition, state, runtime.GOOS, runtime.GOARCH, false); err == nil {
-		t.Fatal("installPackage accepted invalid condition")
+	cfg := &config.Config{
+		BinDir: filepath.Join(tmp, "bin"),
+		OS:     runtime.GOOS,
+		Arch:   runtime.GOARCH,
+		Packages: map[string]config.Package{
+			"badcond":    {Repo: "owner/tool", OS: "("},
+			"ineligible": {Repo: "owner/tool", OS: "not-" + runtime.GOOS},
+			"badrepo":    {Repo: "invalid-repository"},
+		},
 	}
-	if err := doInstall(ctx, client, installer, "tool", invalidCondition, false); err == nil {
-		t.Fatal("doInstall accepted invalid condition")
+	eng := newEngine(cfg, config.NewState(), filepath.Join(tmp, "state.json"))
+	plan, err := eng.Plan(context.Background(), engine.PlanOptions{})
+	if err != nil {
+		t.Fatalf("Plan failed: %v", err)
 	}
-
-	ineligible := &config.Package{Repo: "owner/tool", OS: "not-" + runtime.GOOS}
-	result, err := installPackage(ctx, client, installer, "tool", ineligible, state, runtime.GOOS, runtime.GOARCH, false)
-	if err != nil || result != "" {
-		t.Fatalf("installPackage ineligible = %q, %v", result, err)
+	if len(plan.Errors) != 2 {
+		t.Fatalf("expected 2 plan errors (badcond + badrepo), got %+v", plan.Errors)
 	}
-	if err := doInstall(ctx, client, installer, "tool", ineligible, false); err != nil {
-		t.Fatalf("doInstall ineligible: %v", err)
-	}
-
-	invalidRepo := &config.Package{Repo: "invalid-repository"}
-	if _, err := installPackage(ctx, client, installer, "tool", invalidRepo, state, runtime.GOOS, runtime.GOARCH, false); err == nil {
-		t.Fatal("installPackage accepted invalid repository")
-	}
-	if err := doInstall(ctx, client, installer, "tool", invalidRepo, false); err == nil {
-		t.Fatal("doInstall accepted invalid repository")
-	}
-
-	if updated, err := checkUpdate(ctx, client, "tool", invalidCondition, state, runtime.GOOS, runtime.GOARCH); err == nil || updated {
-		t.Fatalf("checkUpdate invalid condition = %v, %v", updated, err)
-	}
-	if updated, err := checkUpdate(ctx, client, "tool", ineligible, state, runtime.GOOS, runtime.GOARCH); err != nil || updated {
-		t.Fatalf("checkUpdate ineligible = %v, %v", updated, err)
-	}
-	if updated, err := checkUpdate(ctx, client, "tool", invalidRepo, state, runtime.GOOS, runtime.GOARCH); err == nil || updated {
-		t.Fatalf("checkUpdate invalid repository = %v, %v", updated, err)
+	if len(plan.Actions) != 1 || plan.Actions[0].Kind != engine.ActionSkip {
+		t.Fatalf("expected 1 skipped action, got %+v", plan.Actions)
 	}
 }
 
@@ -70,33 +56,41 @@ func TestPackageFlowsReportReleaseFailures(t *testing.T) {
 	http.DefaultTransport = &rewriteTransport{base: originalTransport, apiURL: serverURL}
 	t.Cleanup(func() { http.DefaultTransport = originalTransport })
 
-	ctx := context.Background()
-	client := github.NewClient()
-	installer := install.NewInstaller(t.TempDir())
-	state := &config.State{Packages: map[string]config.InstalledPackage{}}
-	pkg := &config.Package{Repo: "owner/tool"}
-	if _, err := installPackage(ctx, client, installer, "tool", pkg, state, runtime.GOOS, runtime.GOARCH, false); err == nil {
-		t.Fatal("installPackage accepted failed release request")
+	tmp := t.TempDir()
+	cfg := &config.Config{
+		BinDir:   filepath.Join(tmp, "bin"),
+		OS:       runtime.GOOS,
+		Arch:     runtime.GOARCH,
+		Packages: map[string]config.Package{"tool": {Repo: "owner/tool"}},
 	}
-	if err := doInstall(ctx, client, installer, "tool", pkg, false); err == nil {
-		t.Fatal("doInstall accepted failed release request")
+	eng := newEngine(cfg, config.NewState(), filepath.Join(tmp, "state.json"))
+	plan, err := eng.Plan(context.Background(), engine.PlanOptions{})
+	if err != nil {
+		t.Fatalf("Plan returned unexpected fatal err: %v", err)
 	}
-	if updated, err := checkUpdate(ctx, client, "tool", pkg, state, runtime.GOOS, runtime.GOARCH); err == nil || updated {
-		t.Fatalf("checkUpdate release failure = %v, %v", updated, err)
+	if len(plan.Errors) != 1 {
+		t.Fatalf("expected 1 release error, got %+v", plan.Errors)
 	}
 }
 
-func TestInstallPackageReplacesExistingBinary(t *testing.T) {
-	binDir := t.TempDir()
-	installer := install.NewInstaller(binDir)
+func TestInstallPackageReplacesExistingBinaryAndRollsBack(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "share"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "cache"))
+
+	binDir := filepath.Join(tmp, "bin")
+	_ = os.MkdirAll(binDir, 0755)
 	name := "tool"
 	binaryName := name
 	if runtime.GOOS == "windows" {
 		binaryName += ".exe"
 	}
-	if err := os.WriteFile(filepath.Join(binDir, binaryName), []byte("old binary"), 0755); err != nil {
+	binaryPath := filepath.Join(binDir, binaryName)
+	if err := os.WriteFile(binaryPath, []byte("old binary"), 0755); err != nil {
 		t.Fatal(err)
 	}
+
 	archiveName := assetNameForRuntime(name)
 	server := newAPIServer(t, &apiServerState{
 		tag:       "v2.0.0",
@@ -112,68 +106,58 @@ func TestInstallPackageReplacesExistingBinary(t *testing.T) {
 	http.DefaultTransport = &rewriteTransport{base: originalTransport, apiURL: serverURL}
 	t.Cleanup(func() { http.DefaultTransport = originalTransport })
 
-	state := &config.State{Packages: map[string]config.InstalledPackage{
-		name: {Repo: "owner/tool", Version: "v1.0.0", InstallType: config.InstallTypeBinary},
-	}}
-	pkg := &config.Package{Repo: "owner/tool", Asset: "*", InstallType: "auto"}
-	result, err := installPackage(context.Background(), github.NewClient(), installer, name, pkg, state, runtime.GOOS, runtime.GOARCH, false)
-	if err != nil {
-		t.Fatalf("installPackage replacement: %v", err)
+	state := config.NewState()
+	state.SetPackage(name, config.InstalledPackage{
+		Repo:        "owner/tool",
+		Version:     "v1.0.0",
+		InstallType: config.InstallTypeBinary,
+		ExposedPath: binaryPath,
+	})
+	cfg := &config.Config{
+		BinDir: binDir,
+		OS:     runtime.GOOS,
+		Arch:   runtime.GOARCH,
+		Packages: map[string]config.Package{
+			name: {Repo: "owner/tool", Asset: "*"},
+		},
 	}
-	if result == "" {
-		t.Fatal("expected replacement result")
-	}
-	installed, ok := state.GetPackage(name)
-	if !ok || installed.Version != "v2.0.0" {
-		t.Fatalf("unexpected state: %+v", installed)
-	}
-	content, err := os.ReadFile(filepath.Join(binDir, binaryName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(content) != "new binary" {
-		t.Fatalf("binary content = %q", content)
-	}
-}
 
-func TestInstallPackageRestoresBackupOnInstallFailure(t *testing.T) {
-	binDir := t.TempDir()
-	installer := install.NewInstaller(binDir)
-	name := "tool"
-	binaryName := name
-	if runtime.GOOS == "windows" {
-		binaryName += ".exe"
+	eng := newEngine(cfg, state, filepath.Join(tmp, "state.json"))
+	plan, err := eng.Plan(context.Background(), engine.PlanOptions{})
+	if err != nil {
+		t.Fatalf("Plan failed: %v", err)
 	}
-	binaryPath := filepath.Join(binDir, binaryName)
-	if err := os.WriteFile(binaryPath, []byte("old binary"), 0755); err != nil {
-		t.Fatal(err)
+	report, err := eng.Execute(context.Background(), plan, engine.ExecOptions{})
+	if err != nil || len(report.Failed) > 0 || len(report.Applied) != 1 {
+		t.Fatalf("Execute failed: %+v (err=%v)", report, err)
 	}
-	server := newAPIServer(t, &apiServerState{
-		tag:       "v2.0.0",
-		assetName: assetNameForRuntime(name),
+
+	content, err := os.ReadFile(binaryPath)
+	if err != nil || string(content) != "new binary" {
+		t.Fatalf("binary content = %q (err=%v)", string(content), err)
+	}
+
+	// Now simulate a corrupt v3 archive and verify rollback keeps v2 intact.
+	badServer := newAPIServer(t, &apiServerState{
+		tag:       "v3.0.0",
+		assetName: archiveName,
 		assetData: []byte("not a tar archive"),
 	})
-	defer server.Close()
-	serverURL, err := url.Parse(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	originalTransport := http.DefaultTransport
-	http.DefaultTransport = &rewriteTransport{base: originalTransport, apiURL: serverURL}
-	t.Cleanup(func() { http.DefaultTransport = originalTransport })
+	defer badServer.Close()
+	badURL, _ := url.Parse(badServer.URL)
+	http.DefaultTransport = &rewriteTransport{base: originalTransport, apiURL: badURL}
 
-	state := &config.State{Packages: map[string]config.InstalledPackage{
-		name: {Repo: "owner/failing", Version: "v1.0.0", InstallType: config.InstallTypeBinary},
-	}}
-	pkg := &config.Package{Repo: "owner/failing", Asset: "*", InstallType: "auto"}
-	if _, err := installPackage(context.Background(), github.NewClient(), installer, name, pkg, state, runtime.GOOS, runtime.GOARCH, false); err == nil {
-		t.Fatal("expected installation failure")
-	}
-	content, err := os.ReadFile(binaryPath)
+	eng2 := newEngine(cfg, state, filepath.Join(tmp, "state.json"))
+	plan2, err := eng2.Plan(context.Background(), engine.PlanOptions{})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Plan 2 failed: %v", err)
 	}
-	if string(content) != "old binary" {
-		t.Fatalf("backup was not restored: %q", content)
+	report2, err := eng2.Execute(context.Background(), plan2, engine.ExecOptions{})
+	if err != nil || len(report2.Failed) != 1 {
+		t.Fatalf("expected 1 failed install, got %+v (err=%v)", report2, err)
+	}
+	contentAfter, err := os.ReadFile(binaryPath)
+	if err != nil || string(contentAfter) != "new binary" {
+		t.Fatalf("backup was not restored: %q (err=%v)", string(contentAfter), err)
 	}
 }

@@ -493,8 +493,11 @@ func TestSchemaInitDoctorAndInteractiveHelpers(t *testing.T) {
 	if err := config.Save(cfg, cfgPath); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(binDir, "tool"), []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
 	state := &config.State{Packages: map[string]config.InstalledPackage{
-		"tool": {Repo: "owner/tool", Version: "v1.0.0"},
+		"tool": {Repo: "owner/tool", Version: "v1.0.0", ExposedPath: filepath.Join(binDir, "tool")},
 	}}
 	if err := state.SaveState(config.DefaultStatePath()); err != nil {
 		t.Fatal(err)

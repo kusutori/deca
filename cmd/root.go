@@ -3,23 +3,28 @@ package cmd
 import (
 	"context"
 	"fmt"
-	"os"
+	"net/http"
 	"path/filepath"
 	"runtime"
 	"strings"
 
 	"github.com/fatih/color"
+	"github.com/kusutori/deca/internal/config"
+	"github.com/kusutori/deca/internal/download"
+	"github.com/kusutori/deca/internal/engine"
+	"github.com/kusutori/deca/internal/github"
+	"github.com/kusutori/deca/internal/install"
 	"github.com/kusutori/deca/internal/ui"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
 
-// Version, Build, and BuildTime are set at build time
+// Version, Build, and BuildTime are set at build time.
 var Version = "dev"
 var Build = "unknown"
 var BuildTime = "unknown"
 
-// Color definitions for help output
+// Color definitions for help output.
 var (
 	titleColor  = color.New(color.FgCyan, color.Bold)
 	headerColor = color.New(color.FgYellow, color.Bold)
@@ -29,11 +34,11 @@ var (
 	urlColor    = color.New(color.FgBlue, color.Underline)
 )
 
-// RootCmd is the root command
+// RootCmd is the root command.
 var RootCmd = &cobra.Command{
 	Use:   "deca",
 	Short: "GitHub Release package manager",
-	Long: `Deca is a GitHub Release package manager that downloads and manages
+	Long: `Deca is a declarative GitHub Release package manager that downloads and manages
 binaries from GitHub Releases.
 
 Find more information at: https://github.com/kusutori/deca`,
@@ -42,7 +47,7 @@ Find more information at: https://github.com/kusutori/deca`,
 	},
 }
 
-// Execute runs the root command
+// Execute runs the root command.
 func Execute() int {
 	RootCmd.Version = Version + " (build " + Build + ", " + BuildTime + ")"
 	if err := RootCmd.Execute(); err != nil {
@@ -52,24 +57,58 @@ func Execute() int {
 	return 0
 }
 
+// ResetFlags resets persistent global CLI flags between programmatic invocations.
+func ResetFlags() {
+	configPath = ""
+	dryRun = false
+	verbose = false
+}
+
 var (
 	configPath string
 	dryRun     bool
 	verbose    bool
 )
 
+// Test hooks allowing deterministic offline injection without modifying global http.DefaultTransport.
+var (
+	newGitHubClientFunc = defaultNewGitHubClient
+	newFetcherFunc      = func() *download.Fetcher { return download.NewFetcher(nil) }
+)
+
+func defaultNewGitHubClient(cfg *config.Config) *github.Client {
+	var opts []github.ClientOption
+	if cfg != nil && cfg.DownloadProxy != "" {
+		opts = append(opts, github.WithDownloadProxy(cfg.DownloadProxy))
+	}
+	// Preserve compatibility with tests that intercept http.DefaultTransport.
+	opts = append(opts, github.WithHTTPClient(&http.Client{Transport: http.DefaultTransport}))
+	return github.NewClient(opts...)
+}
+
+func newEngine(cfg *config.Config, state *config.State, statePath string) *engine.Engine {
+	ghClient := newGitHubClientFunc(cfg)
+	fetcher := newFetcherFunc()
+	if fetcher.HTTPClient == nil {
+		fetcher.HTTPClient = &http.Client{Transport: http.DefaultTransport}
+	} else if fetcher.HTTPClient.Transport == nil {
+		fetcher.HTTPClient.Transport = http.DefaultTransport
+	}
+	installer := install.NewInstallerWithOptions(cfg.BinDir, config.DefaultPackagesDir(), fetcher)
+	eng := engine.New(cfg, state, statePath, ghClient, installer)
+	eng.DesktopSync = syncDesktopEntry
+	return eng
+}
+
 func init() {
 	RootCmd.PersistentFlags().StringVar(&configPath, "config", "", "Path to config file (default: ~/.config/deca/deca.toml)")
 	RootCmd.PersistentFlags().BoolVar(&dryRun, "dry-run", false, "Show what would be done without making changes")
 	RootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "Verbose output")
 
-	// Set custom help function
 	RootCmd.SetHelpFunc(coloredHelpFunc)
 }
 
-// coloredHelpFunc provides colorful help output
 func coloredHelpFunc(cmd *cobra.Command, args []string) {
-	// Title
 	if cmd.Long != "" {
 		lines := strings.Split(cmd.Long, "\n")
 		for _, line := range lines {
@@ -85,11 +124,9 @@ func coloredHelpFunc(cmd *cobra.Command, args []string) {
 		fmt.Println()
 	}
 
-	// Usage
 	headerColor.Println("Usage:")
 	fmt.Printf("  %s\n\n", cmd.UseLine())
 
-	// Available Commands
 	if cmd.HasAvailableSubCommands() {
 		headerColor.Println("Available Commands:")
 		for _, subcmd := range cmd.Commands() {
@@ -101,7 +138,6 @@ func coloredHelpFunc(cmd *cobra.Command, args []string) {
 		fmt.Println()
 	}
 
-	// Flags
 	if cmd.HasAvailableFlags() {
 		headerColor.Println("Flags:")
 		cmd.Flags().VisitAll(func(f *pflag.Flag) {
@@ -125,11 +161,9 @@ func coloredHelpFunc(cmd *cobra.Command, args []string) {
 		fmt.Println()
 	}
 
-	// Footer
 	descColor.Printf("Use \"%s [command] --help\" for more information about a command.\n", cmd.Name())
 }
 
-// getConfigPath returns the path to the config file
 func getConfigPath() string {
 	if configPath != "" {
 		return configPath
@@ -137,36 +171,24 @@ func getConfigPath() string {
 	return defaultConfigPath()
 }
 
-// defaultConfigPath returns the default config path
 func defaultConfigPath() string {
-	home, _ := os.UserHomeDir()
-	if home == "" {
-		home = os.Getenv("HOME")
-	}
-	if home == "" {
-		home = os.Getenv("USERPROFILE")
-	}
-	return filepath.Join(home, ".config", "deca", "deca.toml")
+	return filepath.Join(config.DefaultConfigDir(), "deca.toml")
 }
 
-// getContext returns a context with cancellation
 func getContext() context.Context {
 	return context.Background()
 }
 
-// printStatus prints a status message
 func printStatus(msg string) {
 	if verbose {
 		fmt.Println(msg)
 	}
 }
 
-// getCurrentOS returns the current operating system
 func getCurrentOS() string {
 	return runtime.GOOS
 }
 
-// getCurrentArch returns the current architecture
 func getCurrentArch() string {
 	return runtime.GOARCH
 }

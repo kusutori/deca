@@ -3,39 +3,37 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
+	"sort"
 
 	"github.com/fatih/color"
 	"github.com/kusutori/deca/internal/config"
 	"github.com/kusutori/deca/internal/install"
+	"github.com/kusutori/deca/internal/paths"
 	"github.com/kusutori/deca/internal/ui"
 	"github.com/spf13/cobra"
 )
 
-// ListCmd lists installed packages
+// ListCmd lists configured packages and their installation status.
 var ListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List installed packages",
-	Long: `List installed packages and their versions.
-
-This command shows all packages in the configuration file
-along with their installed status.`,
+	Long:  `List configured packages along with their installation status and version.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		// Load config
 		cfg, err := loadConfig()
 		if err != nil {
 			return fmt.Errorf("failed to load config: %w", err)
 		}
 
-		// Load state
 		statePath := config.DefaultStatePath()
 		state, err := config.LoadState(statePath)
 		if err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("failed to load state: %w", err)
 		}
 
-		// Check if binaries exist
-		installer := install.NewInstaller(cfg.BinDir)
+		installer := install.NewInstallerWithOptions(cfg.BinDir, config.DefaultPackagesDir(), nil)
+		expandedBinDir := paths.Expand(cfg.BinDir)
 
 		ui.Primary.Println("Packages:")
 		fmt.Println()
@@ -47,54 +45,49 @@ along with their installed status.`,
 			return nil
 		}
 
-		for name, pkg := range cfg.Packages {
+		names := make([]string, 0, len(cfg.Packages))
+		for name := range cfg.Packages {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+
+		for _, name := range names {
+			pkg := cfg.Packages[name]
 			installed, exists := state.GetPackage(name)
 
-			// Determine status indicator and color
 			var statusStr string
-			statusStr = "[ ]"
+			var statusColor *color.Color
 
-			binaryPath := installer.BinDir + "/" + name
-			if runtime.GOOS == "windows" {
-				binaryPath += ".exe"
-			}
-			if installed.ExposedPath != "" {
-				binaryPath = installed.ExposedPath
-			}
-
-			var statusColor interface{}
-			if _, err := os.Stat(binaryPath); err == nil {
-				// Binary exists
-				if exists {
+			if exists {
+				if installer.Verify(name, installed) {
 					statusStr = "[✓]"
 					statusColor = ui.Installed
 				} else {
-					statusStr = "[?]"
+					statusStr = "[!]"
 					statusColor = ui.Warning
 				}
-			} else if exists {
-				// In state but binary missing
-				statusStr = "[!]"
-				statusColor = ui.Warning
 			} else {
-				// Not installed
-				statusStr = "[ ]"
-				statusColor = ui.NotInstalled
+				defaultBin := filepath.Join(expandedBinDir, name)
+				if runtime.GOOS == "windows" {
+					defaultBin += ".exe"
+				}
+				if _, err := os.Stat(defaultBin); err == nil {
+					statusStr = "[?]"
+					statusColor = ui.Warning
+				} else {
+					statusStr = "[ ]"
+					statusColor = ui.NotInstalled
+				}
 			}
 
-			// Print with colors
-			switch c := statusColor.(type) {
-			case *color.Color:
-				c.Print("  " + statusStr + " ")
-			}
+			statusColor.Print("  " + statusStr + " ")
 			ui.PackageName.Println(name)
 			ui.PackageRepo.Printf("    -> %s\n", pkg.Repo)
 
-			version := installed.Version
-			if version == "" {
+			if installed.Version == "" {
 				ui.SearchMeta.Println("    Version: (not installed)")
 			} else {
-				ui.SearchMeta.Printf("    Version: %s\n", version)
+				ui.SearchMeta.Printf("    Version: %s\n", installed.Version)
 			}
 
 			if verbose {
@@ -110,6 +103,9 @@ along with their installed status.`,
 						osArch += pkg.Arch
 					}
 					ui.SearchMeta.Printf("    Platform: %s\n", osArch)
+				}
+				if installed.InstallRoot != "" {
+					ui.SearchMeta.Printf("    Store: %s\n", installed.InstallRoot)
 				}
 			}
 			fmt.Println()

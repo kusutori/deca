@@ -3,860 +3,321 @@ package download
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
-	"errors"
-	"io"
-	"net"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/kusutori/deca/internal/cache"
 	"github.com/kusutori/deca/internal/github"
 	"github.com/ulikunitz/xz"
 )
 
-func TestFindBinary(t *testing.T) {
-	tests := []struct {
-		name    string
-		files   []string
-		search  string
-		want    string
-		tempDir string
-	}{
-		{"exact match", []string{"eza", "README.md"}, "eza", "eza", ""},
-		{"with exe", []string{"app.exe"}, "app", "app.exe", ""},
-		{"contains", []string{"eza-x86_64-unknown-linux-musl"}, "eza", "eza-x86_64-unknown-linux-musl", ""},
-		{"case insensitive", []string{"EZA"}, "eza", "EZA", ""},
-		{"not found", []string{"other"}, "eza", "", ""},
-	}
+func TestFetcherDigestAndChecksumAssetVerification(t *testing.T) {
+	payload := buildTarGz(t, map[string][]byte{
+		"bin/tool": []byte("#!/bin/sh\necho ok\n"),
+	})
+	sum := sha256.Sum256(payload)
+	sumHex := hex.EncodeToString(sum[:])
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := FindBinary(tt.files, tt.search, tt.tempDir)
-			if got != tt.want {
-				t.Errorf("FindBinary(%v, %q, %q) = %q, want %q", tt.files, tt.search, tt.tempDir, got, tt.want)
-			}
+	var serverURL string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/tool.tar.gz":
+			_, _ = w.Write(payload)
+		case "/checksums.txt":
+			_, _ = fmt.Fprintf(w, "%s  other.tar.gz\n%s  tool.tar.gz\n", strings.Repeat("0", 64), sumHex)
+		case "/bad-checksums.txt":
+			_, _ = fmt.Fprintf(w, "%s  tool.tar.gz\n", strings.Repeat("f", 64))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	serverURL = server.URL
+
+	t.Run("native GitHub API digest verified and cached", func(t *testing.T) {
+		c := cache.NewCacheAt(t.TempDir())
+		f := NewFetcher(c)
+		f.ShowProgress = false
+
+		res, err := f.Fetch(context.Background(), FetchOptions{
+			Repo:    "owner/tool",
+			Version: "v1.0.0",
+			Asset: &github.AssetInfo{
+				Name:        "tool.tar.gz",
+				DownloadURL: serverURL + "/tool.tar.gz",
+				Digest:      "sha256:" + sumHex,
+			},
+			Extract: true,
 		})
-	}
-}
+		if err != nil {
+			t.Fatalf("Fetch failed: %v", err)
+		}
+		defer os.RemoveAll(res.TempDir)
 
-func TestFileSize(t *testing.T) {
-	tests := []struct {
-		size int64
-		want string
-	}{
-		{0, "0 B"},
-		{500, "500 B"},
-		{1024, "1.0 KB"},
-		{1536, "1.5 KB"},
-		{1048576, "1.0 MB"},
-		{1073741824, "1.0 GB"},
-	}
+		if !res.Verified || res.SHA256 != sumHex || res.FromCache {
+			t.Fatalf("unexpected result: %+v", res)
+		}
 
-	for _, tt := range tests {
-		t.Run(tt.want, func(t *testing.T) {
-			got := FileSize(tt.size)
-			if got != tt.want {
-				t.Errorf("FileSize(%d) = %q, want %q", tt.size, got, tt.want)
-			}
+		// Second fetch hits cache and still verifies
+		res2, err := f.Fetch(context.Background(), FetchOptions{
+			Repo:    "owner/tool",
+			Version: "v1.0.0",
+			Asset: &github.AssetInfo{
+				Name:        "tool.tar.gz",
+				DownloadURL: serverURL + "/tool.tar.gz",
+				Digest:      "sha256:" + sumHex,
+			},
+			Extract: true,
 		})
-	}
-}
-
-func TestDownloadFileWithCacheFailurePaths(t *testing.T) {
-	tmp := t.TempDir()
-	path := filepath.Join(tmp, "asset.bin")
-	originalGet, originalCreate, originalRename := httpGetFunc, downloadCreate, downloadRename
-	t.Cleanup(func() {
-		httpGetFunc = originalGet
-		downloadCreate = originalCreate
-		downloadRename = originalRename
+		if err != nil {
+			t.Fatalf("second Fetch failed: %v", err)
+		}
+		defer os.RemoveAll(res2.TempDir)
+		if !res2.FromCache || !res2.Verified {
+			t.Fatalf("expected cache hit + verified, got %+v", res2)
+		}
 	})
 
-	httpGetFunc = func(string) (*http.Response, error) { return nil, errors.New("network unavailable") }
-	if err := downloadFileWithCache("unused", path, "owner/fail", "v1", "asset.bin", ""); err == nil {
-		t.Fatal("expected network error")
-	}
+	t.Run("release checksums.txt verification", func(t *testing.T) {
+		f := NewFetcher(cache.NewCacheAt(t.TempDir()))
+		f.ShowProgress = false
 
-	httpGetFunc = func(string) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader("bad gateway"))}, nil
-	}
-	if err := downloadFileWithCache("unused", path, "owner/fail", "v1", "asset.bin", ""); err == nil {
-		t.Fatal("expected HTTP error")
-	}
-
-	httpGetFunc = func(string) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("payload"))}, nil
-	}
-	downloadCreate = func(string) (*os.File, error) { return nil, errors.New("cannot create") }
-	if err := downloadFileWithCache("unused", path, "owner/fail", "v1", "asset.bin", ""); err == nil {
-		t.Fatal("expected create error")
-	}
-
-	downloadCreate = os.Create
-	downloadRename = func(string, string) error { return errors.New("cannot rename") }
-	if err := downloadFileWithCache("unused", path, "owner/fail", "v1", "asset.bin", ""); err == nil {
-		t.Fatal("expected rename error")
-	}
-}
-
-func TestExtractTarGz(t *testing.T) {
-	// Create a test tar.gz file
-	tmpDir := t.TempDir()
-	archivePath := filepath.Join(tmpDir, "test.tar.gz")
-	extractDir := filepath.Join(tmpDir, "extracted")
-
-	// Create test files
-	files := map[string]string{
-		"bin/tool":  "#!/bin/bash\necho hello",
-		"bin/other": "other content",
-		"README":    "readme content",
-	}
-
-	// Create tar.gz
-	createTarGz(t, archivePath, files)
-
-	// Extract
-	filesList, err := extractTarGz(archivePath, extractDir)
-	if err != nil {
-		t.Fatalf("failed to extract tar.gz: %v", err)
-	}
-
-	// Verify files were extracted
-	if len(filesList) != 3 {
-		t.Errorf("expected 3 files, got %d", len(filesList))
-	}
-
-	for name, content := range files {
-		path := filepath.Join(extractDir, name)
-		data, err := os.ReadFile(path)
+		res, err := f.Fetch(context.Background(), FetchOptions{
+			Repo:    "owner/tool",
+			Version: "v1.0.0",
+			Asset: &github.AssetInfo{
+				Name:        "tool.tar.gz",
+				DownloadURL: serverURL + "/tool.tar.gz",
+			},
+			ChecksumAssets: []github.AssetInfo{
+				{Name: "checksums.txt", DownloadURL: serverURL + "/checksums.txt"},
+			},
+			Extract: true,
+		})
 		if err != nil {
-			t.Errorf("failed to read %s: %v", name, err)
-			continue
+			t.Fatalf("Fetch with checksum asset failed: %v", err)
 		}
-		if string(data) != content {
-			t.Errorf("%s content mismatch: got %q, want %q", name, string(data), content)
+		defer os.RemoveAll(res.TempDir)
+		if !res.Verified {
+			t.Fatal("expected Verified=true from checksums.txt")
 		}
+	})
+
+	t.Run("checksum mismatch fails cleanly", func(t *testing.T) {
+		f := NewFetcher(cache.NewCacheAt(t.TempDir()))
+		f.ShowProgress = false
+
+		_, err := f.Fetch(context.Background(), FetchOptions{
+			Repo:    "owner/tool",
+			Version: "v1.0.0",
+			Asset: &github.AssetInfo{
+				Name:        "tool.tar.gz",
+				DownloadURL: serverURL + "/tool.tar.gz",
+			},
+			ChecksumAssets: []github.AssetInfo{
+				{Name: "bad-checksums.txt", DownloadURL: serverURL + "/bad-checksums.txt"},
+			},
+			Extract: true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "checksum verification failed") {
+			t.Fatalf("expected checksum mismatch error, got %v", err)
+		}
+	})
+}
+
+func TestFetcherConcurrentDownloadsRaceFree(t *testing.T) {
+	p1 := []byte("binary-one")
+	p2 := []byte("binary-two")
+	s1 := sha256.Sum256(p1)
+	s2 := sha256.Sum256(p2)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/a" {
+			_, _ = w.Write(p1)
+			return
+		}
+		_, _ = w.Write(p2)
+	}))
+	defer server.Close()
+
+	f := NewFetcher(cache.NewCacheAt(t.TempDir()))
+	f.ShowProgress = false
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			asset := &github.AssetInfo{Name: "a", DownloadURL: server.URL + "/a", Digest: "sha256:" + hex.EncodeToString(s1[:])}
+			if idx%2 == 1 {
+				asset = &github.AssetInfo{Name: "b", DownloadURL: server.URL + "/b", Digest: "sha256:" + hex.EncodeToString(s2[:])}
+			}
+			res, err := f.Fetch(context.Background(), FetchOptions{
+				Repo:    fmt.Sprintf("owner/pkg%d", idx%2),
+				Version: "v1",
+				Asset:   asset,
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			_ = os.RemoveAll(res.TempDir)
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent fetch failed: %v", err)
 	}
 }
 
-func TestExtractZip(t *testing.T) {
-	tmpDir := t.TempDir()
-	archivePath := filepath.Join(tmpDir, "test.zip")
-	extractDir := filepath.Join(tmpDir, "extracted")
+func TestArchiveExtractionAndSecurity(t *testing.T) {
+	t.Run("tar.gz path traversal and symlink escape rejected", func(t *testing.T) {
+		// Path traversal
+		evilTar := buildTarGz(t, map[string][]byte{"../../evil.txt": []byte("nope")})
+		tarPath := filepath.Join(t.TempDir(), "evil.tar.gz")
+		_ = os.WriteFile(tarPath, evilTar, 0644)
+		if _, err := extractTarGz(tarPath, t.TempDir()); err == nil {
+			t.Fatal("expected tar path traversal error")
+		}
 
-	files := map[string]string{
-		"bin/tool.exe": "echo hello",
-		"README":       "readme content",
-	}
-	createZipArchive(t, archivePath, files)
+		// Symlink escape
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		_ = tw.WriteHeader(&tar.Header{
+			Name:     "escape",
+			Typeflag: tar.TypeSymlink,
+			Linkname: "/etc/passwd",
+		})
+		_ = tw.Close()
+		_ = gz.Close()
+		symPath := filepath.Join(t.TempDir(), "sym.tar.gz")
+		_ = os.WriteFile(symPath, buf.Bytes(), 0644)
+		if _, err := extractTarGz(symPath, t.TempDir()); err == nil {
+			t.Fatal("expected tar symlink escape error")
+		}
+	})
 
-	filesList, err := extractZip(archivePath, extractDir)
-	if err != nil {
-		t.Fatalf("failed to extract zip: %v", err)
-	}
-	if len(filesList) != 2 {
-		t.Fatalf("expected 2 files, got %d", len(filesList))
-	}
-	for name, content := range files {
-		data, err := os.ReadFile(filepath.Join(extractDir, name))
+	t.Run("prefix bypass prevented by ensureWithinDir", func(t *testing.T) {
+		base := filepath.Join(t.TempDir(), "dest")
+		evil := base + "-evil/file"
+		if err := ensureWithinDir(base, evil); err == nil {
+			t.Fatal("expected prefix bypass to be rejected")
+		}
+	})
+
+	t.Run("tar.xz and zip extraction", func(t *testing.T) {
+		// tar.xz
+		var xzBuf bytes.Buffer
+		xzw, err := xz.NewWriter(&xzBuf)
 		if err != nil {
-			t.Fatalf("failed to read extracted file %s: %v", name, err)
-		}
-		if string(data) != content {
-			t.Fatalf("content mismatch for %s: got %q want %q", name, string(data), content)
-		}
-	}
-}
-
-func TestExtractZipRejectsPathTraversal(t *testing.T) {
-	tmpDir := t.TempDir()
-	archivePath := filepath.Join(tmpDir, "malicious.zip")
-	file, err := os.Create(archivePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writer := zip.NewWriter(file)
-	entry, err := writer.Create("../outside.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := entry.Write([]byte("bad")); err != nil {
-		t.Fatal(err)
-	}
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := extractZip(archivePath, filepath.Join(tmpDir, "dest")); err == nil {
-		t.Fatal("expected path traversal rejection")
-	}
-}
-
-func TestExtractTarHandlesDirectoriesAndSymlinks(t *testing.T) {
-	tmpDir := t.TempDir()
-	archivePath := filepath.Join(tmpDir, "entries.tar.gz")
-	file, err := os.Create(archivePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gz := gzip.NewWriter(file)
-	tarWriter := tar.NewWriter(gz)
-	entries := []struct {
-		header tar.Header
-		data   string
-	}{
-		{header: tar.Header{Name: "bin/", Mode: 0755, Typeflag: tar.TypeDir}},
-		{header: tar.Header{Name: "bin/tool", Mode: 0755, Typeflag: tar.TypeReg, Size: int64(len("binary"))}, data: "binary"},
-	}
-	if runtime.GOOS != "windows" {
-		entries = append(entries, struct {
-			header tar.Header
-			data   string
-		}{header: tar.Header{Name: "tool-link", Mode: 0755, Typeflag: tar.TypeSymlink, Linkname: "bin/tool"}})
-	}
-	for _, entry := range entries {
-		if err := tarWriter.WriteHeader(&entry.header); err != nil {
 			t.Fatal(err)
 		}
-		if entry.data != "" {
-			if _, err := tarWriter.Write([]byte(entry.data)); err != nil {
-				t.Fatal(err)
-			}
+		tw := tar.NewWriter(xzw)
+		content := []byte("xz-binary")
+		_ = tw.WriteHeader(&tar.Header{Name: "tool", Mode: 0755, Size: int64(len(content))})
+		_, _ = tw.Write(content)
+		_ = tw.Close()
+		_ = xzw.Close()
+
+		xzPath := filepath.Join(t.TempDir(), "tool.tar.xz")
+		_ = os.WriteFile(xzPath, xzBuf.Bytes(), 0644)
+		dest := t.TempDir()
+		files, err := extractTarXz(xzPath, dest)
+		if err != nil || len(files) != 1 {
+			t.Fatalf("extractTarXz failed: %v %v", files, err)
+		}
+
+		// zip
+		var zipBuf bytes.Buffer
+		zw := zip.NewWriter(&zipBuf)
+		fw, _ := zw.Create("tool.exe")
+		_, _ = fw.Write([]byte("win-bin"))
+		_ = zw.Close()
+
+		zipPath := filepath.Join(t.TempDir(), "tool.zip")
+		_ = os.WriteFile(zipPath, zipBuf.Bytes(), 0644)
+		zdest := t.TempDir()
+		zfiles, err := extractZip(zipPath, zdest)
+		if err != nil || len(zfiles) != 1 {
+			t.Fatalf("extractZip failed: %v %v", zfiles, err)
+		}
+	})
+}
+
+func TestParseChecksumReaderMultiFileDoesNotFalseMatch(t *testing.T) {
+	multi := strings.NewReader(
+		strings.Repeat("a", 64) + "  other-darwin.tar.gz\n" +
+			strings.Repeat("b", 64) + "  other-windows.zip\n",
+	)
+	if info, err := ParseChecksumReader(multi, "tool-linux.tar.gz"); err == nil {
+		t.Fatalf("expected error when filename missing from multi-file checksums, got %+v", info)
+	}
+
+	bsd := strings.NewReader("SHA256 (tool-linux.tar.gz) = " + strings.Repeat("c", 64) + "\n")
+	info, err := ParseChecksumReader(bsd, "tool-linux.tar.gz")
+	if err != nil || info.Expected != strings.Repeat("c", 64) {
+		t.Fatalf("BSD style checksum parse failed: %+v %v", info, err)
+	}
+
+	bare := strings.NewReader(strings.Repeat("d", 64) + "\n")
+	info, err = ParseChecksumReader(bare, "tool-linux.tar.gz")
+	if err != nil || info.Expected != strings.Repeat("d", 64) {
+		t.Fatalf("single bare hash parse failed: %+v %v", info, err)
+	}
+}
+
+func TestFindBinaryAndFileSize(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(dir, "bin"), 0755)
+	_ = os.WriteFile(filepath.Join(dir, "README.md"), []byte("docs"), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "bin", "rg"), []byte("#!/bin/sh\n"), 0755)
+
+	got := FindBinary([]string{"README.md", "bin/rg"}, "ripgrep", dir)
+	if got != "bin/rg" {
+		t.Fatalf("FindBinary = %q, want bin/rg", got)
+	}
+
+	if FileSize(500) != "500 B" || FileSize(2048) != "2.0 KB" {
+		t.Fatalf("unexpected FileSize outputs: %q %q", FileSize(500), FileSize(2048))
+	}
+}
+
+func buildTarGz(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for name, content := range files {
+		if err := tw.WriteHeader(&tar.Header{
+			Name: name,
+			Mode: 0755,
+			Size: int64(len(content)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(content); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if err := tarWriter.Close(); err != nil {
+	if err := tw.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := gz.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
-	dest := filepath.Join(tmpDir, "dest")
-	files, err := extractTarGz(archivePath, dest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(files) != len(entries) {
-		t.Fatalf("extracted entries = %v", files)
-	}
-	if runtime.GOOS != "windows" {
-		if info, err := os.Lstat(filepath.Join(dest, "tool-link")); err != nil || info.Mode()&os.ModeSymlink == 0 {
-			t.Fatalf("expected symlink: %v, %v", info, err)
-		}
-	}
-}
-
-func TestExtractTarXz(t *testing.T) {
-	// Create a test tar.xz file
-	tmpDir := t.TempDir()
-	archivePath := filepath.Join(tmpDir, "test.tar.xz")
-	extractDir := filepath.Join(tmpDir, "extracted")
-
-	// Create test files
-	files := map[string]string{
-		"bin/tool":  "#!/bin/bash\necho hello",
-		"bin/other": "other content",
-		"README":    "readme content",
-	}
-
-	// Create tar.xz
-	createTarXz(t, archivePath, files)
-
-	// Extract
-	filesList, err := extractTarXz(archivePath, extractDir)
-	if err != nil {
-		t.Fatalf("failed to extract tar.xz: %v", err)
-	}
-
-	// Verify files were extracted
-	if len(filesList) != 3 {
-		t.Errorf("expected 3 files, got %d", len(filesList))
-	}
-
-	for name, content := range files {
-		path := filepath.Join(extractDir, name)
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Errorf("failed to read %s: %v", name, err)
-			continue
-		}
-		if string(data) != content {
-			t.Errorf("%s content mismatch: got %q, want %q", name, string(data), content)
-		}
-	}
-}
-
-func TestExtractTarXzSecurity(t *testing.T) {
-	tmpDir := t.TempDir()
-	archivePath := filepath.Join(tmpDir, "test.tar.xz")
-	extractDir := filepath.Join(tmpDir, "extracted")
-
-	// Create a malicious tar file with path traversal
-	createMaliciousTarXz(t, archivePath, "../outside.txt")
-
-	// Extract should fail
-	_, err := extractTarXz(archivePath, extractDir)
-	if err == nil {
-		t.Error("expected error for path traversal attack")
-	}
-}
-
-func TestExtractTarGzSecurity(t *testing.T) {
-	tmpDir := t.TempDir()
-	archivePath := filepath.Join(tmpDir, "test.tar.gz")
-	extractDir := filepath.Join(tmpDir, "extracted")
-
-	// Create a malicious tar file with path traversal
-	createMaliciousTarGz(t, archivePath, "../outside.txt")
-
-	// Extract should fail
-	_, err := extractTarGz(archivePath, extractDir)
-	if err == nil {
-		t.Error("expected error for path traversal attack")
-	}
-}
-
-func TestDownloadAndExtractWithCacheTarGz(t *testing.T) {
-	tmpDir := t.TempDir()
-	oldHome := os.Getenv("HOME")
-	os.Setenv("HOME", tmpDir)
-	t.Cleanup(func() { os.Setenv("HOME", oldHome) })
-
-	archivePath := filepath.Join(tmpDir, "tool.tar.gz")
-	createTarGz(t, archivePath, map[string]string{"tool": "binary"})
-	payload, err := os.ReadFile(archivePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write(payload)
-	}))
-	defer server.Close()
-
-	result, err := DownloadAndExtractWithCache(&github.AssetInfo{
-		Name:        "tool.tar.gz",
-		DownloadURL: server.URL,
-	}, runtimeGOOS(), runtimeGOARCH(), "owner/repo", "v1.0.0")
-	if err != nil {
-		t.Fatalf("DownloadAndExtractWithCache failed: %v", err)
-	}
-	defer os.RemoveAll(result.TempDir)
-
-	if !result.IsBinary || len(result.Files) != 1 || result.Files[0] != "tool" {
-		t.Fatalf("unexpected result: %+v", result)
-	}
-	if _, err := os.Stat(filepath.Join(result.TempDir, "tool")); err != nil {
-		t.Fatalf("expected extracted tool: %v", err)
-	}
-	// A second download must use the cached archive rather than the server.
-	server.Close()
-	cachedResult, err := DownloadAndExtractWithCache(&github.AssetInfo{
-		Name:        "tool.tar.gz",
-		DownloadURL: server.URL,
-	}, runtimeGOOS(), runtimeGOARCH(), "owner/repo", "v1.0.0")
-	if err != nil {
-		t.Fatalf("cached DownloadAndExtractWithCache failed: %v", err)
-	}
-	defer os.RemoveAll(cachedResult.TempDir)
-	if len(cachedResult.Files) != 1 || cachedResult.Files[0] != "tool" {
-		t.Fatalf("unexpected cached result: %+v", cachedResult)
-	}
-}
-
-func TestDownloadAndExtractWithCacheZipAndSingleExe(t *testing.T) {
-	tmpDir := t.TempDir()
-	zipPath := filepath.Join(tmpDir, "tool.zip")
-	createZipArchive(t, zipPath, map[string]string{"tool.exe": "binary"})
-	zipPayload, err := os.ReadFile(zipPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/zip":
-			_, _ = w.Write(zipPayload)
-		case "/exe":
-			_, _ = w.Write([]byte("exe payload"))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
-	zipResult, err := DownloadAndExtractWithCache(&github.AssetInfo{Name: "tool.zip", DownloadURL: server.URL + "/zip"}, "windows", "amd64", "", "")
-	if err != nil {
-		t.Fatalf("zip download failed: %v", err)
-	}
-	defer os.RemoveAll(zipResult.TempDir)
-	if len(zipResult.Files) != 1 || zipResult.Files[0] != "tool.exe" {
-		t.Fatalf("unexpected zip files: %+v", zipResult.Files)
-	}
-
-	exeResult, err := DownloadAndExtractWithCache(&github.AssetInfo{Name: "tool.exe", DownloadURL: server.URL + "/exe"}, "windows", "amd64", "", "")
-	if err != nil {
-		t.Fatalf("exe download failed: %v", err)
-	}
-	defer os.RemoveAll(exeResult.TempDir)
-	if len(exeResult.Files) != 1 || exeResult.Files[0] != "tool.exe" {
-		t.Fatalf("unexpected exe files: %+v", exeResult.Files)
-	}
-}
-
-func TestCopyFileAndDownloadAndExtractNoCache(t *testing.T) {
-	tmpDir := t.TempDir()
-	src := filepath.Join(tmpDir, "src.bin")
-	dst := filepath.Join(tmpDir, "dst.bin")
-	if err := os.WriteFile(src, []byte("copy payload"), 0750); err != nil {
-		t.Fatal(err)
-	}
-	if err := copyFile(src, dst); err != nil {
-		t.Fatalf("copyFile failed: %v", err)
-	}
-	data, err := os.ReadFile(dst)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "copy payload" {
-		t.Fatalf("unexpected copied content: %q", data)
-	}
-	info, err := os.Stat(dst)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0750 {
-		t.Fatalf("expected copied mode 0750, got %v", info.Mode().Perm())
-	}
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("plain binary"))
-	}))
-	defer server.Close()
-
-	result, err := DownloadAndExtract(&github.AssetInfo{Name: "tool.bin", DownloadURL: server.URL}, "linux", "amd64")
-	if err != nil {
-		t.Fatalf("DownloadAndExtract failed: %v", err)
-	}
-	defer os.RemoveAll(result.TempDir)
-	if !result.IsBinary || len(result.Files) != 1 || result.Files[0] != "tool.bin" {
-		t.Fatalf("unexpected result: %+v", result)
-	}
-}
-
-func TestVerifyChecksumFailures(t *testing.T) {
-	tmpDir := t.TempDir()
-	path := filepath.Join(tmpDir, "payload.bin")
-	if err := os.WriteFile(path, []byte("payload"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	SetAssetDigest("sha256:" + strings.Repeat("0", 64))
-	defer ClearAssetDigest()
-	if err := verifyChecksumIfAvailable(path, "payload.bin"); err == nil {
-		t.Fatal("expected checksum mismatch error")
-	}
-}
-
-func TestParseChecksumVariantsAndLocalVerification(t *testing.T) {
-	tmpDir := t.TempDir()
-	oldWd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(tmpDir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(oldWd) })
-
-	payload := filepath.Join(tmpDir, "payload.bin")
-	if err := os.WriteFile(payload, []byte("payload"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	sha256Sum, err := ComputeSHA256(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sha512Sum, err := ComputeSHA512(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	checksumPath := filepath.Join(tmpDir, "checksums.txt")
-	content := strings.Join([]string{
-		"# comment",
-		strings.Repeat("a", 32) + "  other.bin",
-		sha512Sum + "  *nested/payload.bin",
-		sha256Sum,
-	}, "\n")
-	if err := os.WriteFile(checksumPath, []byte(content), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	info, err := ParseChecksumFile(checksumPath, "payload.bin")
-	if err != nil {
-		t.Fatalf("ParseChecksumFile failed: %v", err)
-	}
-	if info.Type != ChecksumTypeSHA512 || info.Expected != sha512Sum {
-		t.Fatalf("unexpected checksum info: %+v", info)
-	}
-
-	if err := verifyChecksumIfAvailable(payload, "payload.bin"); err != nil {
-		t.Fatalf("local checksum verification failed: %v", err)
-	}
-
-	missingChecksumPath := filepath.Join(tmpDir, "missing-checksums.txt")
-	if err := os.WriteFile(missingChecksumPath, []byte("not-a-hash other.bin\nalso-not-a-hash missing.bin\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ParseChecksumFile(missingChecksumPath, "absent.bin"); err == nil {
-		t.Fatal("expected missing checksum error")
-	}
-	if _, err := ParseChecksumFile(filepath.Join(tmpDir, "missing.txt"), "payload.bin"); err == nil {
-		t.Fatal("expected missing checksum file error")
-	}
-	if err := VerifyChecksum(payload, sha256Sum, ChecksumTypeMD5); err == nil {
-		t.Fatal("expected unsupported checksum error")
-	}
-}
-
-func TestFindBinaryExecutableFallback(t *testing.T) {
-	tmpDir := t.TempDir()
-	toolPath := filepath.Join(tmpDir, "bin", "fallback")
-	if err := os.MkdirAll(filepath.Dir(toolPath), 0755); err != nil {
-		t.Fatal(err)
-	}
-	mode := os.FileMode(0755)
-	if runtime.GOOS == "windows" {
-		mode = 0644
-	}
-	if err := os.WriteFile(toolPath, []byte("binary"), mode); err != nil {
-		t.Fatal(err)
-	}
-	files := []string{"docs/readme.txt", "bin/fallback"}
-	got := FindBinary(files, "missing", tmpDir)
-	if runtime.GOOS == "windows" {
-		if got != "" {
-			t.Fatalf("windows should not see executable mode fallback, got %q", got)
-		}
-		return
-	}
-	if got != "bin/fallback" {
-		t.Fatalf("expected executable fallback, got %q", got)
-	}
-}
-
-func TestVerifyChecksumWithAssetDigest(t *testing.T) {
-	tmpDir := t.TempDir()
-	path := filepath.Join(tmpDir, "payload.bin")
-	if err := os.WriteFile(path, []byte("payload"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	sum, err := ComputeSHA256(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	SetAssetDigest("sha256:" + sum)
-	defer ClearAssetDigest()
-	if err := verifyChecksumIfAvailable(path, "payload.bin"); err != nil {
-		t.Fatalf("expected checksum verification success: %v", err)
-	}
-}
-
-// Helper functions
-
-func createTarGz(t *testing.T, path string, files map[string]string) {
-	t.Helper()
-
-	out, err := os.Create(path)
-	if err != nil {
-		t.Fatalf("failed to create archive: %v", err)
-	}
-	defer out.Close()
-
-	gw := gzip.NewWriter(out)
-	defer gw.Close()
-
-	tw := tar.NewWriter(gw)
-	defer tw.Close()
-
-	for name, content := range files {
-		hdr := &tar.Header{
-			Name: name,
-			Mode: 0644,
-			Size: int64(len(content)),
-		}
-		if err := tw.WriteHeader(hdr); err != nil {
-			t.Fatalf("failed to write header: %v", err)
-		}
-		if _, err := tw.Write([]byte(content)); err != nil {
-			t.Fatalf("failed to write content: %v", err)
-		}
-	}
-}
-
-func createMaliciousTarGz(t *testing.T, path string, maliciousFile string) {
-	t.Helper()
-
-	out, err := os.Create(path)
-	if err != nil {
-		t.Fatalf("failed to create archive: %v", err)
-	}
-	defer out.Close()
-
-	gw := gzip.NewWriter(out)
-	defer gw.Close()
-
-	tw := tar.NewWriter(gw)
-	defer tw.Close()
-
-	hdr := &tar.Header{
-		Name: maliciousFile,
-		Mode: 0644,
-		Size: 10,
-	}
-	if err := tw.WriteHeader(hdr); err != nil {
-		t.Fatalf("failed to write header: %v", err)
-	}
-	if _, err := tw.Write([]byte("malicious")); err != nil {
-		t.Fatalf("failed to write content: %v", err)
-	}
-}
-
-func createZip(t *testing.T, path string, files map[string]string) {
-	t.Helper()
-	// Skip if zip is not available
-	if !hasZipCommand() {
-		t.Skip("zip command not available")
-	}
-
-	// Create a temporary directory with files
-	tmpDir := t.TempDir()
-	for name, content := range files {
-		p := filepath.Join(tmpDir, name)
-		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
-			t.Fatalf("failed to create dir: %v", err)
-		}
-		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
-			t.Fatalf("failed to write file: %v", err)
-		}
-	}
-}
-
-func createZipArchive(t *testing.T, path string, files map[string]string) {
-	t.Helper()
-	out, err := os.Create(path)
-	if err != nil {
-		t.Fatalf("failed to create zip: %v", err)
-	}
-	defer out.Close()
-	zw := zip.NewWriter(out)
-	defer zw.Close()
-	for name, content := range files {
-		w, err := zw.Create(name)
-		if err != nil {
-			t.Fatalf("failed to create zip entry: %v", err)
-		}
-		if _, err := w.Write([]byte(content)); err != nil {
-			t.Fatalf("failed to write zip entry: %v", err)
-		}
-	}
-}
-
-func runtimeGOOS() string {
-	return "linux"
-}
-
-func runtimeGOARCH() string {
-	return "amd64"
-}
-
-func hasZipCommand() bool {
-	_, err := os.Stat("/usr/bin/zip")
-	return err == nil
-}
-
-// createTarXz creates a tar.xz archive for testing
-func createTarXz(t *testing.T, path string, files map[string]string) {
-	t.Helper()
-
-	out, err := os.Create(path)
-	if err != nil {
-		t.Fatalf("failed to create archive: %v", err)
-	}
-	defer out.Close()
-
-	xw, err := xz.NewWriter(out)
-	if err != nil {
-		t.Fatalf("failed to create xz writer: %v", err)
-	}
-	defer xw.Close()
-
-	tw := tar.NewWriter(xw)
-	defer tw.Close()
-
-	for name, content := range files {
-		hdr := &tar.Header{
-			Name: name,
-			Mode: 0644,
-			Size: int64(len(content)),
-		}
-		if err := tw.WriteHeader(hdr); err != nil {
-			t.Fatalf("failed to write header: %v", err)
-		}
-		if _, err := tw.Write([]byte(content)); err != nil {
-			t.Fatalf("failed to write content: %v", err)
-		}
-	}
-}
-
-// createMaliciousTarXz creates a malicious tar.xz archive with path traversal
-func createMaliciousTarXz(t *testing.T, path string, maliciousFile string) {
-	t.Helper()
-
-	out, err := os.Create(path)
-	if err != nil {
-		t.Fatalf("failed to create archive: %v", err)
-	}
-	defer out.Close()
-
-	xw, err := xz.NewWriter(out)
-	if err != nil {
-		t.Fatalf("failed to create xz writer: %v", err)
-	}
-	defer xw.Close()
-
-	tw := tar.NewWriter(xw)
-	defer tw.Close()
-
-	hdr := &tar.Header{
-		Name: maliciousFile,
-		Mode: 0644,
-		Size: 10,
-	}
-	if err := tw.WriteHeader(hdr); err != nil {
-		t.Fatalf("failed to write header: %v", err)
-	}
-	if _, err := tw.Write([]byte("malicious")); err != nil {
-		t.Fatalf("failed to write content: %v", err)
-	}
-}
-
-// Fuzz-like test for archive extraction
-func TestExtractTarInvalid(t *testing.T) {
-	tmpDir := t.TempDir()
-	archivePath := filepath.Join(tmpDir, "invalid.tar.gz")
-	extractDir := filepath.Join(tmpDir, "extracted")
-
-	// Write invalid data
-	if err := os.WriteFile(archivePath, []byte("not a valid gzip"), 0644); err != nil {
-		t.Fatalf("failed to write invalid archive: %v", err)
-	}
-
-	// Extract should fail
-	_, err := extractTarGz(archivePath, extractDir)
-	if err == nil {
-		t.Error("expected error for invalid archive")
-	}
-}
-
-// Mock downloadFile for testing (we don't test actual HTTP in unit tests)
-func TestDownloadFile_InvalidURL(t *testing.T) {
-	err := downloadFile("http://invalid.example.com/nonexistent", "/tmp/test")
-	if err == nil {
-		t.Error("expected error for invalid URL")
-	}
-}
-
-func TestProgressBarFor(t *testing.T) {
-	origIsTerminal := isTerminal
-	origWriter := progressWriter
-	t.Cleanup(func() {
-		isTerminal = origIsTerminal
-		progressWriter = origWriter
-	})
-
-	isTerminal = func(uintptr) bool { return true }
-	progressWriter = io.Discard
-
-	if bar := progressBarFor(128, "test.bin"); bar == nil {
-		t.Error("expected progress bar to be created")
-	}
-
-	isTerminal = func(uintptr) bool { return false }
-	if bar := progressBarFor(128, "test.bin"); bar != nil {
-		t.Error("expected no progress bar when not a terminal")
-	}
-
-	if bar := progressBarFor(0, "test.bin"); bar != nil {
-		t.Error("expected no progress bar for zero content length")
-	}
-}
-
-func TestDownloadFile_WithProgress(t *testing.T) {
-	origIsTerminal := isTerminal
-	origWriter := progressWriter
-	t.Cleanup(func() {
-		isTerminal = origIsTerminal
-		progressWriter = origWriter
-	})
-
-	isTerminal = func(uintptr) bool { return true }
-	progressWriter = io.Discard
-
-	payload := []byte("download payload")
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", "16")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(payload)
-	})
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Skipf("skipping download test; cannot open listener: %v", err)
-	}
-	server := httptest.NewUnstartedServer(handler)
-	server.Listener = ln
-	server.Start()
-	defer server.Close()
-
-	tmpDir := t.TempDir()
-	target := filepath.Join(tmpDir, "payload.bin")
-	if err := DownloadFile(server.URL, target); err != nil {
-		t.Fatalf("DownloadFile failed: %v", err)
-	}
-
-	data, err := os.ReadFile(target)
-	if err != nil {
-		t.Fatalf("failed to read downloaded file: %v", err)
-	}
-	if string(data) != string(payload) {
-		t.Fatalf("downloaded data mismatch: got %q, want %q", string(data), string(payload))
-	}
-}
-
-func TestDownloadFile_HTTPNon2xx(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "forbidden", http.StatusForbidden)
-	}))
-	defer srv.Close()
-
-	err := DownloadFile(srv.URL, filepath.Join(t.TempDir(), "x"))
-	if err == nil {
-		t.Fatal("expected error")
-	}
-}
-
-func TestDownloadFile_InvalidURL_Regression(t *testing.T) {
-	err := DownloadFile("://bad-url", filepath.Join(t.TempDir(), "x"))
-	if err == nil {
-		t.Fatal("expected error")
-	}
+	return buf.Bytes()
 }

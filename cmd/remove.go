@@ -3,7 +3,6 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/kusutori/deca/internal/config"
 	"github.com/kusutori/deca/internal/install"
@@ -11,16 +10,14 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// RemoveCmd removes a package
+// RemoveCmd removes one or more packages from config and uninstalls them.
 var RemoveCmd = &cobra.Command{
 	Use:   "remove <name> ...",
 	Short: "Remove a package from configuration and uninstall",
 	Long: `Remove a package from the configuration and uninstall it.
 
-This command removes the specified package from the configuration
-file and uninstalls the installed binary or system package.
-
-Multiple packages can be removed at once by specifying multiple names.`,
+This command removes the specified package from deca.toml and uninstalls
+its exposed binaries, store directory, system package, and desktop entry.`,
 	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := loadConfig()
@@ -37,30 +34,44 @@ Multiple packages can be removed at once by specifying multiple names.`,
 		keepInstalled, _ := cmd.Flags().GetBool("keep-installed")
 		keepDesktop, _ := cmd.Flags().GetBool("keep-desktop")
 
+		installer := install.NewInstallerWithOptions(cfg.BinDir, config.DefaultPackagesDir(), nil)
+		configMutated := false
+		stateMutated := false
+
 		for _, name := range args {
-			if _, exists := cfg.Packages[name]; !exists {
+			_, inConfig := cfg.Packages[name]
+			if !inConfig {
 				ui.Warning.Printf("Package %s not found in config, checking installed packages...\n", name)
 			}
 
 			installedPkg, installed := state.GetPackage(name)
 
-			if _, exists := cfg.Packages[name]; exists {
-				delete(cfg.Packages, name)
-				configPath := getConfigPath()
-				if err := config.Save(cfg, configPath); err != nil {
-					return fmt.Errorf("failed to save config: %w", err)
+			if dryRun {
+				if inConfig {
+					ui.Info.Printf("[dry-run] Would remove %s from config\n", name)
 				}
+				if !keepInstalled && installed {
+					ui.Info.Printf("[dry-run] Would uninstall %s (%s)\n", name, installedPkg.Version)
+				}
+				continue
+			}
+
+			if inConfig {
+				delete(cfg.Packages, name)
+				configMutated = true
 				ui.Success.Printf("Removed %s from config\n", name)
 			}
 
 			if !keepInstalled && installed {
-				installer := install.NewInstaller(cfg.BinDir)
 				err := installer.Uninstall(name, installedPkg.InstallType, installedPkg.SystemPkgName, install.UninstallMetadata{
-					InstallRoot: installedPkg.InstallRoot,
-					ExposedPath: installedPkg.ExposedPath,
-					ProductCode: installedPkg.ProductCode,
+					InstallRoot:         installedPkg.InstallRoot,
+					ExposedPath:         installedPkg.ExposedPath,
+					ExposedBins:         installedPkg.ExposedBins,
+					VersionedBinaryPath: installedPkg.VersionedBinaryPath,
+					PackageManager:      installedPkg.PackageManager,
+					ProductCode:         installedPkg.ProductCode,
 				})
-				if err != nil {
+				if err != nil && !os.IsNotExist(err) {
 					ui.Warning.Printf("Warning: failed to uninstall %s: %v\n", name, err)
 					ui.Info.Println("You may need to manually remove the package")
 				} else {
@@ -77,17 +88,14 @@ Multiple packages can be removed at once by specifying multiple names.`,
 						ui.Success.Printf("Removed binary %s\n", name)
 					}
 				}
-				if installedPkg.VersionedBinaryPath != "" && installedPkg.InstallRoot == "" {
-					symlinkPath := filepath.Join(expandPath(cfg.BinDir), name)
-					if removeErr := install.UninstallVersioned(symlinkPath, installedPkg.VersionedBinaryPath); removeErr != nil {
-						ui.Warning.Printf("Warning: failed to remove versioned binary: %v\n", removeErr)
-					}
-				}
 			}
 
-			desktopPath := config.DesktopEntryPath(name)
-			if _, err := os.Stat(desktopPath); err == nil {
-				if !keepDesktop {
+			desktopPath := installedPkg.DesktopPath
+			if desktopPath == "" {
+				desktopPath = config.DesktopEntryPath(name)
+			}
+			if !keepDesktop {
+				if _, err := os.Stat(desktopPath); err == nil {
 					if err := os.Remove(desktopPath); err != nil {
 						ui.Warning.Printf("Warning: failed to remove desktop entry: %v\n", err)
 					} else {
@@ -96,13 +104,26 @@ Multiple packages can be removed at once by specifying multiple names.`,
 				}
 			}
 
-			if installed {
+			if installed && !keepInstalled {
 				state.RemovePackage(name)
+				stateMutated = true
 			}
 		}
 
-		if err := state.SaveState(statePath); err != nil {
-			ui.Warning.Printf("Warning: failed to save state: %v\n", err)
+		if dryRun {
+			return nil
+		}
+
+		if configMutated {
+			if err := config.Save(cfg, getConfigPath()); err != nil {
+				return fmt.Errorf("failed to save config: %w", err)
+			}
+		}
+
+		if stateMutated {
+			if err := state.SaveState(statePath); err != nil {
+				ui.Warning.Printf("Warning: failed to save state: %v\n", err)
+			}
 		}
 
 		return nil

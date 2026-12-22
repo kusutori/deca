@@ -48,7 +48,7 @@ func TestIsHexString(t *testing.T) {
 	}{
 		{"b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9", true},
 		{"B94D27B9934D3E08A52E52D7DA7DABFAC484EFE37A5380EE9088F7ACE2EF CDE9", false}, // contains space
-		{"b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde", true},  // odd length
+		{"b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde", true},    // odd length
 		{"", false},
 		{"gg", false}, // invalid hex
 	}

@@ -105,6 +105,7 @@ func InjectSchema(configPath, schemaPath string) error {
 // Run executes Deca CLI commands and returns process exit code.
 // Example args: []string{"status"} or []string{"add", "owner/repo"}.
 func (c *Client) Run(args []string) int {
+	cmd.ResetFlags()
 	fullArgs := append([]string{}, args...)
 	if c.ConfigPath != "" {
 		fullArgs = append([]string{"--config", c.ConfigPath}, fullArgs...)

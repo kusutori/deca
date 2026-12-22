@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -159,21 +160,22 @@ func TestPackageRef(t *testing.T) {
 }
 
 func TestDefaultDirsAndSaveLoadDefault(t *testing.T) {
-	oldHome := getenvFunc("HOME")
-	oldUserProfile := getenvFunc("USERPROFILE")
-	oldLocalAppData := getenvFunc("LOCALAPPDATA")
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", tmpDir)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
 	t.Setenv("USERPROFILE", "")
 	t.Setenv("LOCALAPPDATA", filepath.Join(tmpDir, "LocalAppData"))
-	t.Cleanup(func() {
-		t.Setenv("HOME", oldHome)
-		t.Setenv("USERPROFILE", oldUserProfile)
-		t.Setenv("LOCALAPPDATA", oldLocalAppData)
-	})
 
 	if got := DefaultConfigDir(); got != filepath.Join(tmpDir, ".config", "deca") {
 		t.Fatalf("DefaultConfigDir = %s", got)
+	}
+	if got := DefaultDataDir(); got != filepath.Join(tmpDir, ".local", "share", "deca") {
+		t.Fatalf("DefaultDataDir = %s", got)
+	}
+	if got := DefaultPackagesDir(); got != filepath.Join(tmpDir, ".local", "share", "deca", "packages") {
+		t.Fatalf("DefaultPackagesDir = %s", got)
 	}
 	if got := DefaultDesktopDir(); got != filepath.Join(tmpDir, ".local", "share", "applications") {
 		t.Fatalf("DefaultDesktopDir = %s", got)
@@ -183,24 +185,103 @@ func TestDefaultDirsAndSaveLoadDefault(t *testing.T) {
 	}
 
 	cfg := &Config{
-		BinDir:   filepath.Join(tmpDir, "bin"),
-		OS:       "linux",
-		Arch:     "amd64",
-		Packages: map[string]Package{"tool": {Repo: "owner/tool"}},
+		Schema:        "deca.schema.json",
+		BinDir:        filepath.Join(tmpDir, "bin"),
+		OS:            "linux",
+		Arch:          "amd64",
+		DownloadProxy: "https://ghfast.top",
+		Settings: Settings{
+			AutoUpdate:    true,
+			CheckInterval: "24h",
+			Concurrency:   4,
+		},
+		SystemInfo: &SystemInfo{
+			OS:             "linux",
+			Arch:           "amd64",
+			Distribution:   "ubuntu",
+			PackageManager: "apt",
+			BinDir:         filepath.Join(tmpDir, "bin"),
+		},
+		Packages: map[string]Package{
+			"tool": {Repo: "owner/tool"},
+			"ripgrep": {
+				Repo:        "BurntSushi/ripgrep",
+				Version:     "14.1.0",
+				Asset:       "*musl*.tar.gz",
+				OS:          "linux || darwin",
+				Arch:        "amd64",
+				InstallType: "portable",
+				Bins:        []string{"rg"},
+				Versioned:   true,
+				Prerelease:  true,
+			},
+			"gui.app": {
+				Repo:        "owner/gui",
+				Asset:       "*.AppImage",
+				InstallType: "portable",
+				Bins:        []string{"gui-app"},
+				Versioned:   true,
+				Prerelease:  true,
+				Desktop: &DesktopConfig{
+					Name:       "GUI App",
+					Comment:    "A GUI app",
+					Icon:       "gui",
+					Terminal:   true,
+					Categories: "Utility",
+					MimeTypes:  "text/plain",
+				},
+			},
+		},
 	}
 	path := filepath.Join(DefaultConfigDir(), "deca.toml")
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		t.Fatal(err)
-	}
 	if err := Save(cfg, path); err != nil {
 		t.Fatalf("Save failed: %v", err)
 	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `tool = "owner/tool"`) {
+		t.Fatalf("expected short format in saved TOML, got:\n%s", string(raw))
+	}
+
 	loaded, err := LoadDefault()
 	if err != nil {
 		t.Fatalf("LoadDefault failed: %v", err)
 	}
 	if loaded.Packages["tool"].Repo != "owner/tool" {
 		t.Fatalf("unexpected loaded config: %+v", loaded)
+	}
+	if loaded.DownloadProxy != "https://ghfast.top" || loaded.Settings.Concurrency != 4 {
+		t.Fatalf("unexpected proxy/settings: %+v", loaded)
+	}
+	if len(loaded.Packages["ripgrep"].Bins) != 1 || loaded.Packages["ripgrep"].Bins[0] != "rg" {
+		t.Fatalf("expected ripgrep bins [rg], got %+v", loaded.Packages["ripgrep"].Bins)
+	}
+	if loaded.Packages["gui.app"].Desktop == nil || loaded.Packages["gui.app"].Desktop.Name != "GUI App" {
+		t.Fatalf("expected desktop config preserved, got %+v", loaded.Packages["gui.app"].Desktop)
+	}
+	if err := Save(nil, path); err == nil {
+		t.Fatal("expected error when saving nil config")
+	}
+}
+
+func TestPackageSpecHashAndShortFormat(t *testing.T) {
+	p1 := Package{Repo: "owner/tool"}
+	p2 := Package{Repo: "owner/tool", InstallType: "auto"}
+	p3 := Package{Repo: "owner/tool", Asset: "*.tar.gz"}
+
+	if !p1.IsShortFormat() || !p2.IsShortFormat() {
+		t.Fatal("expected simple packages to use short format")
+	}
+	if p3.IsShortFormat() {
+		t.Fatal("expected package with asset pattern not to be short format")
+	}
+	if p1.SpecHash() != p2.SpecHash() {
+		t.Fatalf("auto install_type should normalize to same SpecHash: %s vs %s", p1.SpecHash(), p2.SpecHash())
+	}
+	if p1.SpecHash() == p3.SpecHash() {
+		t.Fatal("expected different SpecHash when asset pattern changes")
 	}
 }
 

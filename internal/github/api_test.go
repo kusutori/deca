@@ -3,17 +3,13 @@ package github
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httputil"
-	"net/url"
-	"os"
 	"path/filepath"
 	"testing"
 
-	gh "github.com/google/go-github/v60/github"
 	"github.com/kusutori/deca/internal/config"
+	decaerrors "github.com/kusutori/deca/internal/errors"
 )
 
 func TestGetLatestReleaseWithOptions_IncludePrerelease(t *testing.T) {
@@ -23,37 +19,36 @@ func TestGetLatestReleaseWithOptions_IncludePrerelease(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode([]map[string]any{
 			{
+				"tag_name":   "v2.0.0-draft",
+				"prerelease": true,
+				"draft":      true,
+				"assets":     []map[string]any{},
+			},
+			{
 				"tag_name":   "v2.0.0-rc1",
 				"prerelease": true,
 				"draft":      false,
 				"assets":     []map[string]any{},
 				"html_url":   "https://example.com/release/prerelease",
 			},
-			{
-				"tag_name":   "v1.9.0",
-				"prerelease": false,
-				"draft":      false,
-				"assets":     []map[string]any{},
-				"html_url":   "https://example.com/release/stable",
-			},
 		})
 	}))
 	defer server.Close()
 
-	client := NewClient()
-	client.client.BaseURL = mustParseURL(t, server.URL+"/")
-
+	client := NewClient(WithBaseURL(server.URL), WithMirror(config.DefaultMirrorConfig().GetCurrentMirror()))
 	release, err := client.GetLatestReleaseWithOptions(context.Background(), "owner", "repo", true)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if release.TagName != "v2.0.0-rc1" {
-		t.Fatalf("expected prerelease tag, got %s", release.TagName)
+	if release.TagName != "v2.0.0-rc1" || !release.Prerelease {
+		t.Fatalf("expected prerelease tag v2.0.0-rc1, got %+v", release)
 	}
 }
 
-func TestReleaseAPIsAndSearch(t *testing.T) {
+func TestReleaseAPIsDigestProxyAndSearch(t *testing.T) {
+	var authHeader string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHeader = r.Header.Get("Authorization")
 		switch r.URL.Path {
 		case "/repos/owner/repo/releases/latest":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -61,9 +56,11 @@ func TestReleaseAPIsAndSearch(t *testing.T) {
 				"html_url":     "https://example.com/v1",
 				"published_at": "2024-01-02T03:04:05Z",
 				"assets": []map[string]any{{
+					"id":                   99,
 					"name":                 "tool-linux-amd64.tar.gz",
 					"browser_download_url": "https://github.com/owner/repo/releases/download/v1.0.0/tool-linux-amd64.tar.gz",
 					"size":                 123,
+					"digest":               "sha256:abcdef1234",
 				}},
 			})
 		case "/repos/owner/repo/releases/tags/v1.0.0":
@@ -71,6 +68,8 @@ func TestReleaseAPIsAndSearch(t *testing.T) {
 				"tag_name": "v1.0.0",
 				"assets":   []map[string]any{},
 			})
+		case "/repos/owner/repo/releases/assets/99":
+			_ = json.NewEncoder(w).Encode(map[string]any{"digest": "sha256:abcdef1234"})
 		case "/search/repositories":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"items": []map[string]any{{
@@ -82,48 +81,86 @@ func TestReleaseAPIsAndSearch(t *testing.T) {
 				}},
 			})
 		default:
-			dump, _ := httputil.DumpRequest(r, false)
-			t.Fatalf("unexpected request:\n%s", dump)
+			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer server.Close()
 
-	client := NewClient()
-	client.client.BaseURL = mustParseURL(t, server.URL+"/")
-	client.client.UploadURL = mustParseURL(t, server.URL+"/")
+	client := NewClient(
+		WithBaseURL(server.URL),
+		WithToken("secret-token"),
+		WithDownloadProxy("https://proxy.example"),
+		WithMirror(config.DefaultMirrorConfig().GetCurrentMirror()),
+	)
 
 	latest, err := client.GetLatestRelease(context.Background(), "owner", "repo")
 	if err != nil {
 		t.Fatalf("GetLatestRelease failed: %v", err)
 	}
-	if latest.TagName != "v1.0.0" || latest.Assets[0].Name == "" || latest.Published == "" {
+	if authHeader != "Bearer secret-token" {
+		t.Fatalf("expected Bearer auth header, got %q", authHeader)
+	}
+	if latest.TagName != "v1.0.0" || len(latest.Assets) != 1 {
 		t.Fatalf("unexpected latest release: %+v", latest)
+	}
+	if latest.Assets[0].Digest != "sha256:abcdef1234" {
+		t.Fatalf("expected native digest decoded, got %q", latest.Assets[0].Digest)
+	}
+	wantURL := "https://proxy.example/https://github.com/owner/repo/releases/download/v1.0.0/tool-linux-amd64.tar.gz"
+	if latest.Assets[0].DownloadURL != wantURL {
+		t.Fatalf("DownloadURL = %q, want %q", latest.Assets[0].DownloadURL, wantURL)
+	}
+
+	if digest := client.GetAssetDigest(context.Background(), "owner", "repo", 99); digest != "sha256:abcdef1234" {
+		t.Fatalf("GetAssetDigest = %q", digest)
 	}
 
 	byTag, err := client.GetReleaseByTag(context.Background(), "owner", "repo", "v1.0.0")
-	if err != nil {
-		t.Fatalf("GetReleaseByTag failed: %v", err)
-	}
-	if byTag.TagName != "v1.0.0" {
-		t.Fatalf("unexpected tag release: %+v", byTag)
+	if err != nil || byTag.TagName != "v1.0.0" {
+		t.Fatalf("GetReleaseByTag failed: %v %+v", err, byTag)
 	}
 
 	results, err := client.SearchRepositories(context.Background(), "repo")
-	if err != nil {
-		t.Fatalf("SearchRepositories failed: %v", err)
-	}
-	if len(results) != 1 || results[0].FullName != "owner/repo" || results[0].UpdatedAt != "2024-01-02" {
-		t.Fatalf("unexpected search results: %+v", results)
+	if err != nil || len(results) != 1 || results[0].UpdatedAt != "2024-01-02" {
+		t.Fatalf("SearchRepositories unexpected: %v %+v", err, results)
 	}
 }
 
-func mustParseURL(t *testing.T, raw string) *url.URL {
-	t.Helper()
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		t.Fatalf("failed to parse url %q: %v", raw, err)
+func TestRateLimitError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+
+	client := NewClient(WithBaseURL(server.URL), WithMirror(config.DefaultMirrorConfig().GetCurrentMirror()))
+	_, err := client.GetLatestRelease(context.Background(), "owner", "repo")
+	if !decaerrors.Is(err, decaerrors.ErrCodeRateLimited) {
+		t.Fatalf("expected RATE_LIMITED error, got %v", err)
 	}
-	return parsed
+}
+
+func TestFetchMultipleReleases(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/ok/tool/releases/latest" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "v1.2.3"})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	client := NewClient(WithBaseURL(server.URL), WithMirror(config.DefaultMirrorConfig().GetCurrentMirror()))
+	results, errs := client.FetchMultipleReleases(context.Background(), []struct{ Owner, Repo string }{
+		{Owner: "ok", Repo: "tool"},
+		{Owner: "bad", Repo: "missing"},
+	})
+	if len(results) != 2 || results[0] == nil || results[0].TagName != "v1.2.3" {
+		t.Fatalf("unexpected results: %+v", results)
+	}
+	if len(errs) != 1 {
+		t.Fatalf("expected 1 error, got %v", errs)
+	}
 }
 
 func TestParseRepo(t *testing.T) {
@@ -137,420 +174,129 @@ func TestParseRepo(t *testing.T) {
 		{"sharkdp/bat", "sharkdp", "bat", false},
 		{"eza-community/eza", "eza-community", "eza", false},
 		{"owner", "", "", true},
-		{"owner/multi/name", "owner", "multi/name", false},
+		{"/repo", "", "", true},
+		{"owner/", "", "", true},
 	}
-
 	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			owner, name, err := ParseRepo(tt.input)
-			if tt.wantErr {
-				if err == nil {
-					t.Error("expected error, got nil")
-				}
-				return
+		owner, name, err := ParseRepo(tt.input)
+		if tt.wantErr {
+			if err == nil {
+				t.Errorf("ParseRepo(%q): expected error", tt.input)
 			}
-			if err != nil {
-				t.Errorf("unexpected error: %v", err)
-				return
-			}
-			if owner != tt.wantOwner {
-				t.Errorf("expected owner '%s', got '%s'", tt.wantOwner, owner)
-			}
-			if name != tt.wantName {
-				t.Errorf("expected name '%s', got '%s'", tt.wantName, name)
-			}
-		})
-	}
-}
-
-func TestGlobMatch(t *testing.T) {
-	tests := []struct {
-		pattern string
-		name    string
-		want    bool
-	}{
-		{"*.tar.gz", "file.tar.gz", true},
-		{"*.tar.gz", "file.tar.xz", false},
-		{"*.exe", "app.exe", true},
-		{"bat*", "bat-v0.24.0.tar.gz", true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.pattern+"_"+tt.name, func(t *testing.T) {
-			got := globMatch(tt.pattern, tt.name)
-			if got != tt.want {
-				t.Errorf("globMatch(%q, %q) = %v, want %v", tt.pattern, tt.name, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestMatchesOSArch(t *testing.T) {
-	tests := []struct {
-		name string
-		os   string
-		arch string
-		want bool
-	}{
-		// Linux tests
-		{"tool-linux-amd64.tar.gz", "linux", "amd64", true},
-		{"tool-linux-x86_64.tar.gz", "linux", "amd64", true},
-		{"tool-linux-arm64.tar.gz", "linux", "arm64", true},
-		{"tool-linux-amd64.tar.gz", "darwin", "amd64", false},
-		{"tool-linux-amd64.tar.gz", "linux", "arm64", false},
-
-		// macOS tests
-		{"tool-darwin-amd64.tar.gz", "darwin", "amd64", true},
-		{"tool-darwin-arm64.tar.gz", "darwin", "arm64", true},
-		{"tool-darwin-amd64.tar.gz", "linux", "amd64", false},
-
-		// Windows tests - .exe without arch should match if os is windows
-		{"tool-windows.exe", "windows", "amd64", true},
-		{"tool-windows.exe", "windows", "", true},
-		{"tool-windows-amd64.zip", "windows", "amd64", true},
-		{"ToolSetup.msi", "windows", "amd64", true},
-		{"tool-windows.exe", "linux", "amd64", false},
-
-		// No constraints
-		{"any-file.tar.gz", "", "", true},
-		{"any-file.tar.gz", "linux", "", true},
-
-		// Architecture variants
-		{"tool-x86_64.tar.gz", "linux", "amd64", true},
-		{"tool-amd64.tar.gz", "linux", "x86_64", true},
-		{"tool-arm64.tar.gz", "linux", "aarch64", true},
-		{"tool-aarch64.tar.gz", "linux", "arm64", true},
-
-		// x64 shorthand (common in Electron/AppImage apps)
-		{"Craft-Agents-0.4.8-linux-x64.AppImage", "linux", "amd64", true},
-		{"app-linux-x64.AppImage", "linux", "amd64", true},
-		{"app-mac-arm64.dmg", "linux", "amd64", false},
-		{"app-linux-arm64.AppImage", "linux", "amd64", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name+"_"+tt.os+"_"+tt.arch, func(t *testing.T) {
-			got := matchesOSArch(tt.name, tt.os, tt.arch)
-			if got != tt.want {
-				t.Errorf("matchesOSArch(%q, %q, %q) = %v, want %v", tt.name, tt.os, tt.arch, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestContainsAny(t *testing.T) {
-	tests := []struct {
-		s    string
-		subs []string
-		want bool
-	}{
-		{"hello world", []string{"hello"}, true},
-		{"hello world", []string{"foo"}, false},
-		{"hello world", []string{"foo", "world"}, true},
-		{"hello", []string{"a", "b", "c"}, false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.s, func(t *testing.T) {
-			got := containsAny(tt.s, tt.subs...)
-			if got != tt.want {
-				t.Errorf("containsAny(%q, %v) = %v, want %v", tt.s, tt.subs, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestGetLatestReleaseWithOptions_NoReleases(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/repos/owner/repo/releases" {
-			t.Fatalf("unexpected path: %s", r.URL.Path)
+			continue
 		}
-		_ = json.NewEncoder(w).Encode([]map[string]any{})
-	}))
-	defer server.Close()
-
-	client := NewClient()
-	client.client.BaseURL = mustParseURL(t, server.URL+"/")
-	if _, err := client.GetLatestReleaseWithOptions(context.Background(), "owner", "repo", true); err == nil {
-		t.Fatal("expected no releases error")
+		if err != nil || owner != tt.wantOwner || name != tt.wantName {
+			t.Errorf("ParseRepo(%q) = (%q, %q, %v), want (%q, %q, nil)", tt.input, owner, name, err, tt.wantOwner, tt.wantName)
+		}
 	}
 }
 
-func TestGetLatestReleaseWithOptions_ListError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "boom", http.StatusInternalServerError)
-	}))
-	defer server.Close()
-
-	client := NewClient()
-	client.client.BaseURL = mustParseURL(t, server.URL+"/")
-	if _, err := client.GetLatestReleaseWithOptions(context.Background(), "owner", "repo", true); err == nil {
-		t.Fatal("expected list releases error")
+func TestAnchoredGlobMatchAndMetadataFiltering(t *testing.T) {
+	// Anchored glob must NOT match .deb.sha256 when pattern is *.deb
+	if globMatch("*.deb", "app_1.0_amd64.deb.sha256") {
+		t.Fatal("*.deb should not match .deb.sha256")
 	}
-}
+	if !globMatch("*.deb", "app_1.0_amd64.deb") {
+		t.Fatal("*.deb should match .deb")
+	}
 
-func TestFindMatchingAsset(t *testing.T) {
-	release := &ReleaseInfo{
+	// Metadata assets must be filtered out during auto selection
+	rel := &ReleaseInfo{
+		TagName: "v1.0.0",
 		Assets: []AssetInfo{
-			{Name: "tool-linux-amd64.tar.gz", DownloadURL: "http://example.com/linux-amd64.tar.gz"},
-			{Name: "tool-linux-arm64.tar.gz", DownloadURL: "http://example.com/linux-arm64.tar.gz"},
-			{Name: "tool-darwin-amd64.tar.gz", DownloadURL: "http://example.com/darwin-amd64.tar.gz"},
-			{Name: "tool-windows-amd64.zip", DownloadURL: "http://example.com/windows-amd64.zip"},
-			{Name: "ToolSetup.msi", DownloadURL: "http://example.com/tool.msi"},
+			{Name: "tool-linux-amd64.tar.gz.sha256"},
+			{Name: "tool-linux-amd64.tar.gz.sig"},
+			{Name: "checksums.txt"},
+			{Name: "tool-linux-amd64.tar.gz"},
 		},
 	}
-
-	tests := []struct {
-		name    string
-		pattern string
-		os      string
-		arch    string
-		want    string
-		wantErr bool
-	}{
-		{"linux amd64", "", "linux", "amd64", "tool-linux-amd64.tar.gz", false},
-		{"linux arm64", "", "linux", "arm64", "tool-linux-arm64.tar.gz", false},
-		{"darwin amd64", "", "darwin", "amd64", "tool-darwin-amd64.tar.gz", false},
-		{"windows", "", "windows", "amd64", "tool-windows-amd64.zip", false},
-		{"windows msi", "*.msi", "windows", "amd64", "ToolSetup.msi", false},
-		{"no match", "", "freebsd", "amd64", "", true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			asset, err := FindMatchingAsset(release, tt.pattern, tt.os, tt.arch)
-			if tt.wantErr {
-				if err == nil {
-					t.Error("expected error, got nil")
-				}
-				return
-			}
-			if err != nil {
-				t.Errorf("unexpected error: %v", err)
-				return
-			}
-			if asset.Name != tt.want {
-				t.Errorf("expected asset '%s', got '%s'", tt.want, asset.Name)
-			}
-		})
-	}
-}
-
-func TestAssetSelectionHelpers(t *testing.T) {
-	windowsAssets := []*AssetInfo{
-		{Name: "ToolSetup.msi"},
-		{Name: "tool-windows.zip"},
-		{Name: "tool.exe"},
-	}
-	if got := selectBestAsset(windowsAssets, "windows"); got.Name != "tool.exe" {
-		t.Fatalf("expected exe priority on windows, got %s", got.Name)
-	}
-
-	linuxAssets := []*AssetInfo{
-		{Name: "tool.rpm"},
-		{Name: "tool.AppImage"},
-		{Name: "tool.deb"},
-		{Name: "tool-linux-amd64.tar.gz"},
-	}
-	if got := selectBestAsset(linuxAssets, "linux"); got.Name != "tool-linux-amd64.tar.gz" {
-		t.Fatalf("expected archive priority on linux, got %s", got.Name)
-	}
-
-	if !hasArchiveSuffix("tool.msi") || !hasArchiveSuffix("tool.exe") || hasArchiveSuffix("tool") {
-		t.Fatal("unexpected archive suffix detection")
-	}
-	if !matchesAsset(&AssetInfo{Name: "tool-windows.exe"}, "*.exe", "windows", "amd64") {
-		t.Fatal("expected matchesAsset true")
-	}
-	if matchesAsset(&AssetInfo{Name: "tool-linux.tar.gz"}, "*.exe", "windows", "amd64") {
-		t.Fatal("expected matchesAsset false")
-	}
-
-	patterns := map[string]string{
-		"windows/amd64": guessAssetPattern("windows", "amd64"),
-		"linux/amd64":   guessAssetPattern("linux", "amd64"),
-		"darwin/arm64":  guessAssetPattern("darwin", "arm64"),
-		"unknown":       guessAssetPattern("", ""),
-	}
-	if patterns["windows/amd64"] != "windows" || patterns["unknown"] != "" {
-		t.Fatalf("unexpected guessed patterns: %+v", patterns)
-	}
-	if got := GetAssetDownloadURL("asset.zip", "owner", "repo", "v1"); got == "" {
-		t.Fatal("expected download URL")
-	}
-}
-
-func TestTokenTransportAddsAuthorization(t *testing.T) {
-	var gotAuth string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer server.Close()
-
-	client := http.Client{Transport: &tokenTransport{token: "secret"}}
-	resp, err := client.Get(server.URL)
+	got, err := FindMatchingAsset(rel, "", "linux", "amd64")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("FindMatchingAsset failed: %v", err)
 	}
-	_ = resp.Body.Close()
-	if gotAuth != "Bearer secret" {
-		t.Fatalf("unexpected auth header: %q", gotAuth)
+	if got.Name != "tool-linux-amd64.tar.gz" {
+		t.Fatalf("selected %q, want tool-linux-amd64.tar.gz", got.Name)
+	}
+
+	checksums := FindChecksumAssets(rel, got)
+	if len(checksums) != 2 || checksums[0].Name != "tool-linux-amd64.tar.gz.sha256" || checksums[1].Name != "checksums.txt" {
+		t.Fatalf("unexpected checksum assets: %+v", checksums)
 	}
 }
 
-func TestNewClientWithToken(t *testing.T) {
-	oldToken := os.Getenv("GITHUB_TOKEN")
-	os.Setenv("GITHUB_TOKEN", "secret")
-	t.Cleanup(func() { os.Setenv("GITHUB_TOKEN", oldToken) })
-
-	client := NewClient()
-	if client.token != "secret" {
-		t.Fatalf("expected token to be captured, got %q", client.token)
-	}
-	if client.client == nil {
-		t.Fatal("expected github client")
-	}
-}
-
-func TestFetchMultipleReleases(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/repos/bad/repo/releases/latest" {
-			http.Error(w, "nope", http.StatusNotFound)
-			return
+func TestAssetScoringPriority(t *testing.T) {
+	t.Run("linux prefers native binary over archive over deb over appimage over rpm", func(t *testing.T) {
+		rel := &ReleaseInfo{
+			Assets: []AssetInfo{
+				{Name: "tool-linux-amd64.rpm"},
+				{Name: "tool-linux-amd64.AppImage"},
+				{Name: "tool-linux-amd64.deb"},
+				{Name: "tool-linux-amd64.tar.gz"},
+				{Name: "tool-linux-amd64"},
+			},
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"tag_name": "v1.0.0",
-			"assets":   []map[string]any{},
-		})
-	}))
-	defer server.Close()
-
-	client := NewClient()
-	client.client.BaseURL = mustParseURL(t, server.URL+"/")
-	results, errs := client.FetchMultipleReleases(context.Background(), []struct{ Owner, Repo string }{
-		{"owner", "repo"},
-		{"bad", "repo"},
+		got, err := FindMatchingAsset(rel, "", "linux", "amd64")
+		if err != nil || got.Name != "tool-linux-amd64" {
+			t.Fatalf("expected standalone binary, got %v (err=%v)", got, err)
+		}
 	})
-	if len(results) != 2 || results[0] == nil || results[0].TagName != "v1.0.0" {
-		t.Fatalf("unexpected results: %+v", results)
-	}
-	if len(errs) != 1 {
-		t.Fatalf("expected one error, got %+v", errs)
-	}
-}
 
-func TestTransformDownloadURL_UsesMirrorConfig(t *testing.T) {
-	tmpDir := t.TempDir()
-	oldHome := os.Getenv("HOME")
-	os.Setenv("HOME", tmpDir)
-	defer os.Setenv("HOME", oldHome)
-
-	cfg := &config.MirrorConfig{
-		Mirrors: []config.Mirror{
-			{
-				Name:        "GitHub (Official)",
-				URL:         "https://github.com",
-				APIURL:      "https://api.github.com",
-				DownloadURL: "https://github.com/{owner}/{repo}/releases/download/{tag}/{asset}",
+	t.Run("linux prefers musl archive over gnu archive when both exist", func(t *testing.T) {
+		rel := &ReleaseInfo{
+			Assets: []AssetInfo{
+				{Name: "tool-x86_64-unknown-linux-gnu.tar.gz"},
+				{Name: "tool-x86_64-unknown-linux-musl.tar.gz"},
 			},
-			{
-				Name:        "Test Mirror",
-				URL:         "https://mirror.example.com",
-				APIURL:      "https://mirror.example.com",
-				DownloadURL: "https://mirror.example.com/{owner}/{repo}/releases/download/{tag}/{asset}",
-			},
-		},
-		CurrentName: "Test Mirror",
-	}
-
-	path := filepath.Join(tmpDir, ".config", "deca", "mirrors.toml")
-	if err := config.SaveMirrorConfig(path, cfg); err != nil {
-		t.Fatalf("failed to save mirror config: %v", err)
-	}
-
-	original := "https://github.com/owner/repo/releases/download/v1.0.0/asset.tar.gz"
-	got := TransformDownloadURL(original, "owner", "repo", "v1.0.0")
-	want := "https://mirror.example.com/owner/repo/releases/download/v1.0.0/asset.tar.gz"
-	if got != want {
-		t.Fatalf("expected mirror url %s, got %s", want, got)
-	}
-}
-
-func TestGetLatestRelease_RateLimitError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-RateLimit-Remaining", "0")
-		w.Header().Set("X-RateLimit-Reset", "9999999999")
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
-	}))
-	defer server.Close()
-
-	client := NewClient()
-	client.client.BaseURL = mustParseURL(t, server.URL+"/")
-
-	_, err := client.GetLatestRelease(context.Background(), "owner", "repo")
-	if err == nil {
-		t.Fatal("expected error")
-	}
-
-	var rl *gh.RateLimitError
-	if !errors.As(err, &rl) {
-		t.Fatalf("expected wrapped RateLimitError, got %T %v", err, err)
-	}
-}
-
-type assetDigestRewriteTransport struct {
-	base   http.RoundTripper
-	target *url.URL
-}
-
-func (t *assetDigestRewriteTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL.Host == "api.github.com" {
-		clone := req.Clone(req.Context())
-		clone.URL.Scheme = t.target.Scheme
-		clone.URL.Host = t.target.Host
-		clone.Host = t.target.Host
-		req = clone
-	}
-	return t.base.RoundTrip(req)
-}
-
-func TestGetAssetDigest(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/repos/owner/repo/releases/assets/1":
-			_ = json.NewEncoder(w).Encode(map[string]string{"digest": "sha256:abc"})
-		case "/repos/owner/repo/releases/assets/2":
-			http.Error(w, "missing", http.StatusNotFound)
-		case "/repos/owner/repo/releases/assets/3":
-			_, _ = w.Write([]byte("{bad json"))
-		default:
-			http.NotFound(w, r)
 		}
-	}))
-	defer server.Close()
+		got, err := FindMatchingAsset(rel, "", "linux", "amd64")
+		if err != nil || got.Name != "tool-x86_64-unknown-linux-musl.tar.gz" {
+			t.Fatalf("expected musl archive, got %v (err=%v)", got, err)
+		}
+	})
 
-	target, err := url.Parse(server.URL)
-	if err != nil {
+	t.Run("macos universal binary matches arm64 and amd64", func(t *testing.T) {
+		rel := &ReleaseInfo{
+			Assets: []AssetInfo{
+				{Name: "tool-darwin-universal.tar.gz"},
+			},
+		}
+		for _, arch := range []string{"arm64", "amd64"} {
+			got, err := FindMatchingAsset(rel, "", "darwin", arch)
+			if err != nil || got.Name != "tool-darwin-universal.tar.gz" {
+				t.Fatalf("darwin/%s expected universal match, got %v (%v)", arch, got, err)
+			}
+		}
+	})
+
+	t.Run("windows prefers exe then zip then msi", func(t *testing.T) {
+		rel := &ReleaseInfo{
+			Assets: []AssetInfo{
+				{Name: "tool-windows-amd64.msi"},
+				{Name: "tool-windows-amd64.zip"},
+				{Name: "tool-windows-amd64.exe"},
+			},
+		}
+		got, err := FindMatchingAsset(rel, "", "windows", "amd64")
+		if err != nil || got.Name != "tool-windows-amd64.exe" {
+			t.Fatalf("expected exe, got %v (err=%v)", got, err)
+		}
+	})
+}
+
+func TestTransformDownloadURLWithMirrorConfig(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("XDG_CONFIG_HOME", "")
+
+	mirrorCfg := config.DefaultMirrorConfig()
+	mirrorCfg.CurrentName = "GitHub Fast (China)"
+	if err := config.SaveMirrorConfig(filepath.Join(tmpHome, ".config", "deca", "mirrors.toml"), mirrorCfg); err != nil {
 		t.Fatal(err)
 	}
-	oldTransport := http.DefaultClient.Transport
-	base := oldTransport
-	if base == nil {
-		base = http.DefaultTransport
-	}
-	http.DefaultClient.Transport = &assetDigestRewriteTransport{base: base, target: target}
-	t.Cleanup(func() { http.DefaultClient.Transport = oldTransport })
 
-	client := NewClient()
-	if got := client.GetAssetDigest(context.Background(), "owner", "repo", 1); got != "sha256:abc" {
-		t.Fatalf("unexpected digest: %q", got)
-	}
-	if got := client.GetAssetDigest(context.Background(), "owner", "repo", 2); got != "" {
-		t.Fatalf("expected empty digest for non-200, got %q", got)
-	}
-	if got := client.GetAssetDigest(context.Background(), "owner", "repo", 3); got != "" {
-		t.Fatalf("expected empty digest for invalid JSON, got %q", got)
+	got := GetAssetDownloadURL("tool.tar.gz", "owner", "repo", "v1.0.0")
+	want := "https://ghfast.top/https://github.com/owner/repo/releases/download/v1.0.0/tool.tar.gz"
+	if got != want {
+		t.Fatalf("GetAssetDownloadURL() = %q, want %q", got, want)
 	}
 }

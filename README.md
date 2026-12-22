@@ -71,22 +71,24 @@ Create `~/.config/deca/deca.toml`:
 
 ```toml
 bin_dir = "$HOME/.local/bin"
+# Optional download proxy prefix or {url} template
+# download_proxy = "https://ghfast.top"
 
 [packages]
-# Short format
+# Short format (portable across OS/Arch)
 eza = "eza-community/eza"
 bat = "sharkdp/bat"
 
-# Full format
-zellij = { repo = "zellij-org/zellij", asset = "*.deb" }
-neovim = { repo = "neovim/neovim", version = "0.10.0" }
+# Full format with explicit binaries / version pinning / platform expressions
+ripgrep = { repo = "BurntSushi/ripgrep", bins = ["rg"] }
+zellij = { repo = "zellij-org/zellij", asset = "*.deb", os = "linux" }
+neovim = { repo = "neovim/neovim", version = "0.10.0", bins = ["bin/nvim:nvim"] }
 
 # Windows interactive installer
-sourcegit = { repo = "sourcegit-scm/sourcegit", asset = "*.exe", install_type = "installer" }
+sourcegit = { repo = "sourcegit-scm/sourcegit", asset = "*.exe", install_type = "installer", os = "windows" }
 
 [settings]
-auto_update = true
-check_interval = "24h"
+concurrency = 4
 ```
 
 ## Commands
@@ -94,10 +96,12 @@ check_interval = "24h"
 | Command | Description |
 |------|------|
 | `deca init` | Initialize config and detect system info |
-| `deca apply` | Apply config and install/update all packages |
-| `deca add <owner/repo>` | Add and install a package |
+| `deca apply` | Reconcile packages with `deca.toml` (installs, upgrades, repairs, and prunes removed packages) |
+| `deca apply --no-prune` | Apply without removing packages absent from `deca.toml` |
+| `deca add <owner/repo>` | Add (portable by default) and install a package |
 | `deca add <owner/repo> -i` | Interactive asset selection |
-| `deca add <owner/repo> --asset "*.deb"` | Use asset pattern |
+| `deca add <owner/repo> --asset "*.deb"` | Use anchored glob asset pattern |
+| `deca add <owner/repo> --bins rg` | Expose explicit binary names or `src:dst` mappings |
 | `deca add <owner/repo> --no-install` | Add config only |
 | `deca remove <name>` | Uninstall and remove from config |
 | `deca remove <name> -k` | Remove from config only |
@@ -215,12 +219,12 @@ Install state is stored at `~/.local/state/deca/state.json`:
 
 | Type | Linux/macOS | Windows |
 |------|-------------|---------|
-| Config | `~/.config/deca/deca.toml` | `%APPDATA%\\deca\\deca.toml` |
-| State | `~/.local/state/deca/state.json` | `%LOCALAPPDATA%\\deca\\state.json` |
-| Cache | `~/.cache/deca` | `%LOCALAPPDATA%\\deca\\cache` |
-| Binary dir | `~/.local/bin` | `%LOCALAPPDATA%\\deca\\bin` |
-| Windows package root | n/a | `%LOCALAPPDATA%\\deca\\packages` |
-| Mirror config | `~/.config/deca/mirrors.toml` | `%APPDATA%\\deca\\mirrors.toml` |
+| Config | `$XDG_CONFIG_HOME/deca/deca.toml` (`~/.config/deca/deca.toml`) | `%APPDATA%\deca\deca.toml` |
+| State | `$XDG_STATE_HOME/deca/state.json` (`~/.local/state/deca/state.json`) | `%LOCALAPPDATA%\deca\state.json` |
+| Package store | `$XDG_DATA_HOME/deca/packages` (`~/.local/share/deca/packages`) | `%LOCALAPPDATA%\deca\packages` |
+| Cache | `$XDG_CACHE_HOME/deca` (`~/.cache/deca`) | `%LOCALAPPDATA%\deca\cache` |
+| Binary dir | `~/.local/bin` | `%LOCALAPPDATA%\deca\bin` |
+| Mirror config | `$XDG_CONFIG_HOME/deca/mirrors.toml` | `%APPDATA%\deca\mirrors.toml` |
 
 ## Global Options
 

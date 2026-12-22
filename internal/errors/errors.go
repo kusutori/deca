@@ -15,17 +15,17 @@ const (
 	ErrCodeConfigSave     Code = "CONFIG_SAVE_FAILED"
 
 	// Network errors (2xx)
-	ErrCodeNetwork          Code = "NETWORK_ERROR"
-	ErrCodeGitHubAPI        Code = "GITHUB_API_ERROR"
-	ErrCodeDownloadFailed   Code = "DOWNLOAD_FAILED"
-	ErrCodeRateLimited      Code = "RATE_LIMITED"
+	ErrCodeNetwork        Code = "NETWORK_ERROR"
+	ErrCodeGitHubAPI      Code = "GITHUB_API_ERROR"
+	ErrCodeDownloadFailed Code = "DOWNLOAD_FAILED"
+	ErrCodeRateLimited    Code = "RATE_LIMITED"
 
 	// Installation errors (3xx)
-	ErrCodeAssetNotFound    Code = "ASSET_NOT_FOUND"
-	ErrCodeInstallFailed    Code = "INSTALL_FAILED"
-	ErrCodeExtractFailed    Code = "EXTRACT_FAILED"
-	ErrCodeUnsupportedOS    Code = "UNSUPPORTED_OS"
-	ErrCodeUnsupportedArch  Code = "UNSUPPORTED_ARCH"
+	ErrCodeAssetNotFound   Code = "ASSET_NOT_FOUND"
+	ErrCodeInstallFailed   Code = "INSTALL_FAILED"
+	ErrCodeExtractFailed   Code = "EXTRACT_FAILED"
+	ErrCodeUnsupportedOS   Code = "UNSUPPORTED_OS"
+	ErrCodeUnsupportedArch Code = "UNSUPPORTED_ARCH"
 
 	// System errors (4xx)
 	ErrCodePermissionDenied Code = "PERMISSION_DENIED"
@@ -34,17 +34,17 @@ const (
 	ErrCodeNotFound         Code = "NOT_FOUND"
 
 	// Package errors (5xx)
-	ErrCodePackageNotFound  Code = "PACKAGE_NOT_FOUND"
-	ErrCodePackageExists    Code = "PACKAGE_EXISTS"
-	ErrCodeUpdateFailed     Code = "UPDATE_FAILED"
+	ErrCodePackageNotFound Code = "PACKAGE_NOT_FOUND"
+	ErrCodePackageExists   Code = "PACKAGE_EXISTS"
+	ErrCodeUpdateFailed    Code = "UPDATE_FAILED"
 )
 
 // DecaError is the main error type for Deca
 type DecaError struct {
-	Code     Code
-	Message  string
-	Suggest  string
-	Parent   error
+	Code    Code
+	Message string
+	Suggest string
+	Parent  error
 }
 
 // Error returns the error message
